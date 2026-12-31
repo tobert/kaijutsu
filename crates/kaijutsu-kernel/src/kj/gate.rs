@@ -236,21 +236,35 @@ async fn build_ask(
     caller: &KjCaller,
     spec: &GateSpec,
     remote_mode: Option<crate::runtime::remote_run::RemoteRequestMode>,
-) -> Result<NewAsk, String> {
+) -> Result<(NewAsk, Option<crate::runtime::remote_run::RemoteSubmission>), String> {
     // A bound context's workspace program runs on its provider: the ask keeps
     // what is sent there, and nothing of the kernel's own shell or files.
     let remote = match (caller.inv.context_id, spec.exec_source.as_deref()) {
         (Some(context), Some(_))
             if matches!(crate::execution::classify_planned(&spec.planned), crate::execution::ProgramTarget::Workspace) =>
         {
-            crate::runtime::remote_run::RemoteSubmission::capture(&kernel.kernel_db().lock(), context)?
+            let db = kernel.kernel_db().lock();
+            crate::runtime::remote_run::authorize_project_shell(
+                &db, kernel.execution(), context, caller.inv.actor_id, spec.tool == "shell_readonly",
+            )?;
+            crate::runtime::remote_run::RemoteSubmission::capture(&db, context)?
         }
         _ => None,
     };
     if remote_mode.is_some() && remote.is_none() {
         return Err("the workspace execution binding was lost; no ask was opened and nothing ran".into());
     }
-    let (cwd, mut env, path) = match caller.inv.context_id.filter(|_| remote.is_none()) {
+    // Literal project `kj` calls go directly to the dispatcher. The gate
+    // still records and judges them, but no shell reads a cwd or environment.
+    // In particular, inspecting a receipt must survive project revocation.
+    let kernel_call = if let (Some(context), Some(_)) = (caller.inv.context_id, spec.exec_source.as_deref())
+        && matches!(crate::execution::classify_planned(&spec.planned), crate::execution::ProgramTarget::KernelKj(_))
+    {
+        kernel.kernel_db().lock().has_project(context).map_err(|error| error.to_string())?
+    } else {
+        false
+    };
+    let (cwd, mut env, path) = match caller.inv.context_id.filter(|_| remote.is_none() && !kernel_call) {
         Some(context) => {
             let inputs = crate::runtime::context_shell::ContextShellInputs::load(
                 kernel, context, spec.tool == "shell_readonly", ShellCwd::Context,
@@ -277,6 +291,9 @@ async fn build_ask(
             Some(crate::runtime::remote_run::RemoteRequestMode::Foreground { timeout_ms }) => {
                 format!(" Mode: foreground (timeout {timeout_ms} ms).")
             }
+            Some(crate::runtime::remote_run::RemoteRequestMode::GuardedCommit { timeout_ms, .. }) => {
+                format!(" Mode: foreground (timeout {timeout_ms} ms). Approval is for the inspected commit only.")
+            }
             None => String::new(),
         };
         let sent: Vec<String> = env
@@ -300,7 +317,7 @@ async fn build_ask(
     // The reviewer reads what the command will run, and the run is held to it.
     let mut scripts = Vec::new();
     let mut description = description;
-    if let (Some(context), Some(command)) = (caller.inv.context_id, spec.exec_source.as_deref()) {
+    if !kernel_call && let (Some(context), Some(command)) = (caller.inv.context_id, spec.exec_source.as_deref()) {
         let resolve_cwd = cwd.clone().filter(|_| remote.is_none())
             .unwrap_or_else(|| crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned());
         let (text, read) = crate::council::evidence::for_reviewer(kernel, caller, context, command, &spec.planned, &resolve_cwd).await;
@@ -381,7 +398,7 @@ async fn build_ask(
         ],
         signals: vec![],
     };
-    Ok(ask)
+    Ok((ask, remote))
 }
 
 /// Publish a hint notification after a ledger transaction has committed.
@@ -979,9 +996,10 @@ async fn run_gate_once(
         return GateOutcome::yield_not_allowed();
     }
 
-    // 2. Redeem an existing answer for asks without stored source (retry path).
-    // Result-review answers belong to their retained execution owner.
-    if matches!(verdict, AskVerdict::Escalate) && spec.origin != Origin::HookResult {
+    let guarded_mode = remote_mode.filter(|mode| mode.review().is_some());
+    // Commit answers belong only to their stored execution, not to a retry
+    // with matching text. Result-review answers also have their own owner.
+    if guarded_mode.is_none() && matches!(verdict, AskVerdict::Escalate) && spec.origin != Origin::HookResult {
         let answered = {
             let db = db.lock();
             let redeem = |db: &KernelDb| -> KernelDbResult<_> {
@@ -1074,7 +1092,7 @@ async fn run_gate_once(
     }
 
     // 2b. Spend an unredeemed allow on a retry now covered by a rule/tier.
-    if matches!(verdict, AskVerdict::Allow) && spec.origin != Origin::HookResult {
+    if guarded_mode.is_none() && matches!(verdict, AskVerdict::Allow) && spec.origin != Origin::HookResult {
         let spent = {
             let db = db.lock();
             let spend = || -> KernelDbResult<Option<String>> {
@@ -1108,11 +1126,22 @@ async fn run_gate_once(
 
     // Read before the row commits, so the directory recorded is the one the
     // ask was raised in rather than one a later `cd` moved to.
-    let mut ask = match build_ask(kernel, caller, &spec, remote_mode).await {
+    let (mut ask, remote) = match build_ask(kernel, caller, &spec, remote_mode).await {
         Ok(ask) => ask,
         Err(error) => return GateOutcome::unavailable_without_row(format!(
             "approval gate could not capture command inputs: {error}")),
     };
+    if let Some(mode) = guarded_mode {
+        let (Some(submission), Some(context), Some(source)) = (&remote, caller.inv.context_id, &ask.exec_source) else {
+            return GateOutcome::unavailable_without_row("the commit lost its reviewed execution placement; no ask was opened and nothing ran".into());
+        };
+        let request = submission.request("ask-review".into(), source.clone(), ask.exec_stdin.clone(), spec.tool == "shell_readonly", mode);
+        match crate::runtime::commit_guard::verified_request(kernel, context, caller.inv.actor_id, submission, &request, mode.review()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return GateOutcome::unavailable_without_row("the command does not match its commit review; no ask was opened and nothing ran".into()),
+            Err(why) => return GateOutcome::unavailable_without_row(why),
+        }
+    }
     if let Some(judge) = judge {
         ask.signals.extend(judge.signals());
         ask.description = format!("{}\n\n{}", ask.description, judge.note());
@@ -1139,6 +1168,28 @@ async fn run_gate_once(
             return GateOutcome::unavailable_without_row(format!(
                 "approval gate could not admit context {context}: {error} (fail-closed — nothing was run and no ask was recorded)"
             ));
+        }
+        if let Some(mode) = guarded_mode {
+            let Some(submission) = &remote else {
+                return GateOutcome::unavailable_without_row("the commit lost its reviewed execution placement; no ask was opened and nothing ran".into());
+            };
+            if let Err(why) = crate::runtime::commit_guard::authorize(kernel, &db, context, caller.inv.actor_id, submission) {
+                return GateOutcome::unavailable_without_row(why);
+            }
+            let online = kernel.execution().info_for_binding(&submission.binding);
+            if online.as_ref().map(|info| info.boot_id) != mode.review().map(|review| review.boot_id) {
+                return GateOutcome::unavailable_without_row("the reviewed execution provider changed; nothing ran. Send the command again.".into());
+            }
+            // A retry may have inspected a different checkout. Keep an earlier
+            // active ask with its owner instead of starting a competing run.
+            if verdict != AskVerdict::Deny && let Some(source) = spec.exec_source.as_deref() {
+                match crate::shell_operations::ShellOperationRegistry::active_commit_ask_in(&db, context, source) {
+                    Ok(Some(id)) => return GateOutcome::unavailable_without_row(format!(
+                        "Approval {id} owns an earlier commit submission. No new command ran. Read its status with kj wait --ask '{id}'.")),
+                    Ok(None) => {}
+                    Err(_) => return GateOutcome::unavailable_without_row("the gate could not check for an earlier commit approval; nothing ran".into()),
+                }
+            }
         }
         // A self-confirmation names the actor as its own reviewer: the row
         // is raised, and only that actor may answer it
@@ -1169,11 +1220,14 @@ async fn run_gate_once(
             let performer_id = db.get_context(context).ok().flatten().and_then(|r| r.performer);
             let owner_id = db.live_lineage_root(context).ok().flatten();
             let key_fingerprint = kernel.session_key_fingerprint(caller.inv.session_id);
-            let provider_id = crate::runtime::remote_run::RemoteSubmission::capture(&db, context)
-                .ok()
-                .flatten()
-                .and_then(|r| serde_json::to_string(&r.binding).ok())
-                .unwrap_or_default();
+            let provider_id = match db.execution_binding(context) {
+                Ok(Some(binding)) => match serde_json::to_string(&binding) {
+                    Ok(id) => id,
+                    Err(error) => return GateOutcome::unavailable_without_row(format!("could not record the execution binding: {error}")),
+                },
+                Ok(None) => String::new(),
+                Err(error) => return GateOutcome::unavailable_without_row(format!("could not read the execution binding: {error}")),
+            };
             let action_kind = crate::kernel_db::admission_action_kind(spec.origin).to_string();
             let kind = if kernel.session_holds_user_key(caller.inv.session_id)
                 && owner_id == Some(caller.inv.principal_id)

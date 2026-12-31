@@ -1,7 +1,6 @@
-# The commit guard. Installs a global `pre_call` hook on `shell` that inspects
-# planned `git commit` invocations for `--no-verify`, credentials, real local
-# home paths, non-example Tailscale hostnames, and optional machine-local rules
-# from `/config/kernel/commit-guard.kai`.
+# Refuse an uninspected commit. The kernel checks a bound commit before
+# allow rules or hook asks. The hook never reads the repository or policy.
+# See docs/kaishd.md, "Guarded commits".
 #
 # `kj hook add` is idempotent on `hook_id`, and `HookBody::KaishPath` reads
 # `/config/rc/lib/hooks/commit-guard.kai` fresh on every fire. Symlinked into

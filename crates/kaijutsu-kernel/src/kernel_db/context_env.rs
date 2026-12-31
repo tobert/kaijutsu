@@ -106,6 +106,7 @@ impl KernelDb {
     }
 
     pub(crate) fn require_local_execution(&self, context: ContextId) -> KernelDbResult<()> {
+        self.require_no_project(context)?;
         if self.execution_binding(context)?.is_some() {
             return Err(KernelDbError::Validation("unsupported for a context bound to a remote execution provider".into()));
         }
@@ -199,6 +200,9 @@ impl KernelDb {
         key: &str,
         value: &str,
     ) -> KernelDbResult<()> {
+        if (matches!(key, "HOME" | "SSH_AUTH_SOCK") || value.contains('\0')) && self.has_project(context_id)? {
+            return Err(KernelDbError::Validation(format!("invalid project setting for {key}")));
+        }
         Self::write_context_env(&self.conn, context_id, key, value)
     }
 
@@ -218,11 +222,25 @@ impl KernelDb {
         Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
     }
 
-    /// The variables a shell built for `context_id` exports: the stored rows
-    /// less [`crate::invocation::SHELL_VARS`], which the kernel sets for each
-    /// command. [`Self::set_context_env`] refuses those names, but an older
-    /// database can hold them; such a row stays stored.
+    /// Explicit settings override the defaults captured at admission. Keep
+    /// the two sources separate so deleting an override reveals the snapshot.
     pub(crate) fn get_context_exports(&self, context_id: ContextId) -> KernelDbResult<Vec<ContextEnvRow>> {
+        let mut rows = self.explicit_context_exports(context_id)?;
+        let mut defaults = self.project_defaults(context_id)?;
+        if !defaults.is_empty() {
+            for row in &rows {
+                defaults.remove(&row.key);
+            }
+            rows.extend(defaults.into_iter().map(|(key, value)| ContextEnvRow { context_id, key, value }));
+            rows.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        }
+        Ok(rows)
+    }
+
+    /// Copy only explicit, exportable settings. A stored invocation variable
+    /// from an older database stays on its source context. Project defaults
+    /// travel with an admission, never as independent context settings.
+    pub(super) fn explicit_context_exports(&self, context_id: ContextId) -> KernelDbResult<Vec<ContextEnvRow>> {
         let mut rows = self.get_context_env(context_id)?;
         rows.retain(|row| {
             let reserved = crate::invocation::SHELL_VARS.contains(&row.key.as_str());
@@ -247,9 +265,9 @@ impl KernelDb {
         Ok(deleted > 0)
     }
 
-    /// Copy all env vars from source to target. Returns count copied.
+    /// Copy exportable explicit settings. Returns the number copied.
     pub fn copy_context_env(&self, source: ContextId, target: ContextId) -> KernelDbResult<u64> {
-        let vars = self.get_context_env(source)?;
+        let vars = self.explicit_context_exports(source)?;
         for var in &vars {
             self.set_context_env(target, &var.key, &var.value)?;
         }

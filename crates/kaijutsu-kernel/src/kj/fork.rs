@@ -2544,7 +2544,7 @@ mod tests {
 
         // Set shell config and env on source
         {
-            let db = d.kernel_db().lock();
+            let mut db = d.kernel_db().lock();
             db.upsert_context_shell(&crate::kernel_db::ContextShellRow {
                 context_id: source,
                 cwd: Some("/home/user/project".into()),
@@ -2555,6 +2555,12 @@ mod tests {
             db.set_context_env(source, "EDITOR", "vim").unwrap();
             db.add_context_egress(source, "crates.io").unwrap();
             db.add_context_egress(source, "127.0.0.1").unwrap();
+            db.conn_for_test_mut()
+                .execute(
+                    "INSERT INTO context_env (context_id, key, value) VALUES (?1, 'KJ_TURN', 'stale-turn')",
+                    rusqlite::params![source.as_bytes().as_slice()],
+                )
+                .unwrap();
         }
 
         let c = performer_caller(&d, source);
@@ -2571,6 +2577,13 @@ mod tests {
         assert_eq!(shell.cwd, Some("/home/user/project".into()));
         let env = db.get_context_env(child.context_id).unwrap();
         assert_eq!(env.len(), 2);
+        assert!(
+            db.get_context_env(source).unwrap().iter().any(|v| v.key == "KJ_TURN" && v.value == "stale-turn"),
+            "legacy KJ_TURN stays stored on the source"
+        );
+        assert!(env.iter().any(|v| v.key == "RUST_LOG" && v.value == "debug"), "normal env survives: {env:?}");
+        assert!(env.iter().any(|v| v.key == "EDITOR" && v.value == "vim"), "normal env survives: {env:?}");
+        assert!(!env.iter().any(|v| v.key == "KJ_TURN"), "legacy KJ_TURN must not copy: {env:?}");
         // The fork copies the parent's egress rows too (docs/character-authority.md,
         // "Who changes the list") — a child starts with what its parent
         // had and no more.

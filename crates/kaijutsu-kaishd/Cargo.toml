@@ -13,9 +13,18 @@ async-trait.workspace = true
 capnp.workspace = true
 capnp-rpc.workspace = true
 clap.workspace = true
+filetime = "0.2"
 futures.workspace = true
+# Match the writer's plumbing so inspection sees the tree the writer will publish.
+gix-config = { version = "=0.59.0", features = ["sha1"] }
+gix-hash = { version = "=0.26.2", features = ["sha1"] }
+gix-imara-diff = { version = "=0.2.4", default-features = false }
+gix-index = { version = "=0.54.0", features = ["sha1"] }
+gix-object = { version = "=0.63.0", features = ["sha1"] }
+gix-odb = { version = "=0.83.0", features = ["sha1"] }
+gix-ref = { version = "=0.66.0", features = ["sha1"] }
 kaish-kernel.workspace = true
-kaish-tools-git = { git = "https://github.com/tobert/kaish-extras", rev = "fb5d6cfb146b7f8cbae09cc8694d2d99439bda10" }
+kaish-tools-git = { git = "https://github.com/tobert/kaish-extras", rev = "fb5d6cfb146b7f8cbae09cc8694d2d99439bda10", features = ["commit"] }
 kaish-types.workspace = true
 kaijutsu-client.workspace = true
 kaijutsu-confinement.workspace = true
@@ -25,6 +34,7 @@ opentelemetry.workspace = true
 parking_lot.workspace = true
 russh.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tokio = { workspace = true, features = ["time", "signal", "sync"] }
 tokio-util.workspace = true
 tracing.workspace = true

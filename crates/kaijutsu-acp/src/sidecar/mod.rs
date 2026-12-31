@@ -50,6 +50,7 @@ use usage::TurnUsage;
 
 /// Cap for retained child stderr diagnostics.
 const STDERR_CAP_BYTES: usize = 64 * 1024;
+const AGY_DEFAULT_MODEL: &str = "gemini-4-neon";
 
 /// CLI arguments for `kaijutsu-acp sidecar`.
 #[derive(Args, Debug, Clone)]
@@ -108,7 +109,8 @@ pub struct SidecarArgs {
     #[arg(long = "add-dir")]
     pub add_dirs: Vec<PathBuf>,
 
-    /// Optional model ID to select when the agent advertises a `model` config option.
+    /// ACP model ID. AGY defaults to `gemini-4-neon` and requires the agent to confirm the selection.
+    /// Other backends use their agent default unless a model is requested and a selector is advertised.
     #[arg(long)]
     pub model: Option<String>,
 
@@ -156,6 +158,16 @@ pub fn build_mcp_server_decl(
     backend_agent: &str,
     session_id: &str,
 ) -> McpServerStdio {
+    build_mcp_server_decl_pinned(args, backend_agent, session_id, None, Vec::new())
+}
+
+fn build_mcp_server_decl_pinned(
+    args: &SidecarArgs,
+    backend_agent: &str,
+    session_id: &str,
+    resolved_parent: Option<&str>,
+    env: Vec<EnvVariable>,
+) -> McpServerStdio {
     let mcp_bin = args.mcp_bin.clone().unwrap_or_else(default_mcp_bin);
     let mut mcp_args = vec![
         "--connect".to_string(),
@@ -183,9 +195,9 @@ pub fn build_mcp_server_decl(
         mcp_args.push("--character".to_string());
         mcp_args.push(character.clone());
     }
-    if let Some(parent) = &args.parent {
+    if let Some(parent) = resolved_parent.or(args.parent.as_deref()) {
         mcp_args.push("--parent".to_string());
-        mcp_args.push(parent.clone());
+        mcp_args.push(parent.to_string());
     }
     if let Some(key_file) = &args.key.key_file {
         mcp_args.push("--key-file".to_string());
@@ -195,9 +207,7 @@ pub fn build_mcp_server_decl(
         mcp_args.push("--key-fingerprint".to_string());
         mcp_args.push(fp.clone());
     }
-    McpServerStdio::new("kaijutsu", mcp_bin)
-        .args(mcp_args)
-        .env(Vec::<EnvVariable>::new())
+    McpServerStdio::new("kaijutsu", mcp_bin).args(mcp_args).env(env)
 }
 
 struct SharedState {
@@ -318,6 +328,22 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
         );
     }
 
+    let resolved_parent = parent.context_id.to_hex();
+    let identity_env: Vec<EnvVariable> = if !args.no_mcp && backend.kind == BackendKind::Agy {
+        let mut env = vec![
+            EnvVariable::new("KAIJUTSU_SIDECAR_CONTEXT", attached.context_id.to_hex()),
+            EnvVariable::new("KAIJUTSU_PARENT", resolved_parent.clone()),
+            EnvVariable::new("KAIJUTSU_AGENT", backend.agent),
+            EnvVariable::new("KAIJUTSU_SESSION", session_id.clone()),
+        ];
+        if let Some(character) = &args.character {
+            env.push(EnvVariable::new("KAIJUTSU_CHARACTER", character.clone()));
+        }
+        env
+    } else {
+        Vec::new()
+    };
+
     let driver_nick = format!("driver/{}", attached.context_id.to_hex());
     let driver_instance = format!("sidecar-{}", uuid::Uuid::new_v4());
     actor
@@ -378,6 +404,7 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
     }
     if args.no_mcp {
         for var in [
+            "KAIJUTSU_SIDECAR_CONTEXT",
             "KAIJUTSU_SESSION",
             "KAIJUTSU_AGENT",
             "KAIJUTSU_CHARACTER",
@@ -385,7 +412,15 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
         ] {
             cmd.env_remove(var);
         }
+    } else if backend.kind == BackendKind::Agy {
+        for var in &identity_env {
+            cmd.env(&var.name, &var.value);
+        }
+        if args.character.is_none() {
+            cmd.env_remove("KAIJUTSU_CHARACTER");
+        }
     } else {
+        cmd.env_remove("KAIJUTSU_SIDECAR_CONTEXT");
         cmd.env("KAIJUTSU_SESSION", &session_id)
             .env("KAIJUTSU_AGENT", backend.agent);
         if let Some(character) = &args.character {
@@ -450,6 +485,8 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
     let args_for_loop = args.clone();
     let add_dirs_for_loop = add_dirs.clone();
     let session_for_loop = session_id.clone();
+    let identity_env_for_loop = identity_env;
+    let resolved_parent_for_loop = resolved_parent;
     let actor_for_loop = actor.clone();
     let shutdown_for_loop = shutdown.clone();
     let shared_for_loop = Arc::clone(&shared);
@@ -481,7 +518,12 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
                             notif_shared.usage.lock().record_usage_update(&usage);
                         }
                         SessionUpdate::ConfigOptionUpdate(update) => {
-                            notif_shared.config.lock().update_options(update.config_options);
+                            let mut config = notif_shared.config.lock();
+                            if backend.kind != BackendKind::Agy
+                                || config.agy_session_id.as_ref() == Some(&notif.session_id)
+                            {
+                                config.update_options(update.config_options);
+                            }
                         }
                         SessionUpdate::CurrentModeUpdate(update) => {
                             notif_shared.config.lock().update_current_mode(update.current_mode_id);
@@ -546,6 +588,14 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
 
         let mcp_servers = if args_for_loop.no_mcp {
             Vec::new()
+        } else if backend.kind == BackendKind::Agy {
+            vec![McpServer::Stdio(build_mcp_server_decl_pinned(
+                &args_for_loop,
+                backend.agent,
+                &session_for_loop,
+                Some(&resolved_parent_for_loop),
+                identity_env_for_loop,
+            ))]
         } else {
             vec![McpServer::Stdio(build_mcp_server_decl(
                 &args_for_loop,
@@ -568,8 +618,13 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
         backend.verify_subscription_tier(&init_resp, &new_resp, args_for_loop.allow_api_key_env)?;
 
         let acp_session_id = new_resp.session_id.clone();
-        *shared_for_loop.config.lock() =
-            SessionConfigState::from_new_session(new_resp.config_options.unwrap_or_default(), new_resp.modes);
+        {
+            let mut config = shared_for_loop.config.lock();
+            *config = SessionConfigState::from_new_session(new_resp.config_options.unwrap_or_default(), new_resp.modes);
+            if backend.kind == BackendKind::Agy {
+                config.agy_session_id = Some(acp_session_id.clone());
+            }
+        }
 
         let initial_mode = args_for_loop
             .mode
@@ -578,7 +633,11 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
         if let Some(mode) = initial_mode {
             config::apply_mode(&cx, &acp_session_id, mode, &shared_for_loop.config).await?;
         }
-        if let Some(model) = &args_for_loop.model {
+        let required_model = (backend.kind == BackendKind::Agy)
+            .then(|| args_for_loop.model.as_deref().unwrap_or(AGY_DEFAULT_MODEL));
+        if let Some(model) = required_model {
+            config::apply_required_model(&cx, &acp_session_id, model, &shared_for_loop.config).await?;
+        } else if let Some(model) = &args_for_loop.model {
             config::apply_model(&cx, &acp_session_id, model, &shared_for_loop.config).await?;
         }
 
@@ -590,6 +649,9 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
             }
             None => shared_for_loop.config.lock().current_effort(),
         };
+        if let Some(model) = required_model {
+            config::require_current_model(&shared_for_loop.config, model)?;
+        }
 
         let mut mirror = TurnMirror::new(context_id, session_principal).with_kernel_id(kernel.kernel_id());
         let mut mirror_rx = mirror_rx;
@@ -668,6 +730,30 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
             let _ = mirror.flush_all(&actor_for_loop, false).await;
             mirror.reset_for_turn();
             *shared_for_loop.usage.lock() = TurnUsage::default();
+
+            // Effort can change the advertised selector. Capture the confirmed
+            // model before prompting, not from updates that arrive during the turn.
+            let observed_model = if let Some(model) = required_model {
+                match config::require_current_model(&shared_for_loop.config, model) {
+                    Ok(observed) => Some(observed),
+                    Err(err) => {
+                        let detail = format!("ACP model verification failed before prompt: {err:#}");
+                        if let Err(settle_err) = settle_turn(
+                            &actor_for_loop, context_id, &claimed.turn_id, "failed", None,
+                            Some(&detail), backend.provider, backend.instance, &TurnUsage::default(),
+                        ).await {
+                            tracing::warn!(turn = %claimed.turn_id, error = %settle_err,
+                                "failed to settle turn before prompt; driver disconnect will clear it");
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+            let model_name = observed_model.as_deref()
+                .or(args_for_loop.model.as_deref())
+                .unwrap_or(backend.instance);
 
             let turn_cancel = CancellationToken::new();
             *shared_for_loop.turn_cancel.lock() = turn_cancel.clone();
@@ -754,10 +840,6 @@ pub async fn run_sidecar(args: SidecarArgs) -> Result<()> {
             };
 
             let usage = shared_for_loop.usage.lock().clone();
-            let model_name = args_for_loop
-                .model
-                .as_deref()
-                .unwrap_or(backend.instance);
             let mut settle_err = None;
             for delay_ms in [0_u64, 250, 500, 1000, 2000] {
                 if delay_ms > 0 {

@@ -17,7 +17,7 @@ context (ctx)   make, list, inspect, switch, rotate, archive contexts; set super
 fork            fork this context into a child; stays on the parent
 stage           exclude blocks from model hydration; commit a staged fork
 attach          attach to a context and run its rc attach lifecycle
-workspace (ws)  group host paths and bind them to contexts
+workspace (ws)  list visible projects and path groups; operators configure access and exports
 preset          fork presets: what a child copies
 ```
 
@@ -64,6 +64,7 @@ synth           synthesize context keywords; inspect the semantic index
 kaish           print the kaish language primer
 character       who a name resolves to, its model, and media slots
 backend         LLM endpoints and the models on each
+catalog         audit stored models, limits, character bindings, and prices
 alias           short names for a backend and model
 embedding       semantic index model
 price           token and provider-billed call costs

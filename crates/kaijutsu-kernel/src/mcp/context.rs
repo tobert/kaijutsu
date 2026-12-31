@@ -30,6 +30,10 @@ pub struct CallContext {
     /// Canonical local path verified during broker pre-dispatch review so
     /// `FileToolsServer` rejects a swapped target before writing.
     pub(crate) reviewed_local_path: Option<String>,
+    /// Set only on the broker's dispatch clone. Interactive hook callers
+    /// cannot start a provider inspection or spend another call's review.
+    pub(crate) reviewed_shell_binding: Option<crate::execution::Binding>,
+    pub(crate) reviewed_commit: std::sync::Arc<std::sync::OnceLock<crate::runtime::commit_guard::Review>>,
 }
 
 impl CallContext {
@@ -52,6 +56,8 @@ impl CallContext {
             yield_intent: None,
             reviewed_rel_cwd: None,
             reviewed_local_path: None,
+            reviewed_shell_binding: None,
+            reviewed_commit: Default::default(),
         }
     }
 

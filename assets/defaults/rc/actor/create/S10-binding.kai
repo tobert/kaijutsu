@@ -2,4 +2,9 @@
 # Loaded tools: the definitions each request carries (docs/tools.md).
 set -e
 kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search' 'builtin.turn:done'
-kj tool load 'builtin.file:read' 'builtin.file:edit'
+access="$(kj context info --json | jq -r '.project.access // empty')"
+case "$access" in
+  member) exit 0 ;;
+  read_only) kj tool load 'builtin.file:read' ;;
+  *) kj tool load 'builtin.file:read' 'builtin.file:edit' ;;
+esac

@@ -262,6 +262,10 @@ impl KernelDb {
         id: ContextId,
         ws_id: Option<WorkspaceId>,
     ) -> KernelDbResult<()> {
+        self.require_no_project(id)?;
+        if let Some(workspace) = ws_id {
+            self.require_path_workspace(workspace)?;
+        }
         let updated = self.conn.execute(
             "UPDATE contexts SET workspace_id = ?1 WHERE context_id = ?2",
             params![

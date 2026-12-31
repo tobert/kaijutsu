@@ -32,19 +32,28 @@ approval ledger.
   `<kaijutsu_sidecar>`. A mid-turn driver disconnect faults in-flight and
   queued `TurnLease`s with error blocks and restores passive `client` hold
   behavior.
-- **Driver principal sharing.** Forwarding `kaijutsu-mcp` with the same SSH
-  key shares the sidecar's driver principal. Prefer a dedicated `--character`
-  enrolled key over a root `user` key for unattended runs. Unless `--no-mcp`
-  is set, the sidecar exports `KAIJUTSU_SESSION` and `KAIJUTSU_AGENT` — and
-  sets or clears `KAIJUTSU_CHARACTER` and `KAIJUTSU_PARENT` to match its flags —
-  on the child agent process as fallback pinning for any user-configured
-  `kaijutsu-mcp` spawned alongside `session/new` `mcpServers` without explicit
-  `--session`/`--agent` flags. Note that those environment variables are names
-  (not credentials) inherited by child processes; `--no-mcp` clears inherited
-  `KAIJUTSU_*` variables but does not disable servers configured in the agent's
-  own global settings. Any `kaijutsu-mcp --connect` pinned via `--session` or
-  `KAIJUTSU_SESSION` skips the default PPID hook socket unless `--hook-socket`
-  is passed explicitly.
+- **One Antigravity session, two possible MCP launches.** Use matching
+  `kaijutsu-acp` and `kaijutsu-mcp` builds and the worker's enrolled `agent`
+  key. Antigravity may start a globally configured `kaijutsu-mcp` as well as
+  the one the sidecar declares in `session/new`. Both need the same kernel,
+  key and host verification settings. `--character` alone does not select a key.
+- **Check before delegating.** The driver attaches before Antigravity confirms
+  its subscription tier and model. Have the worker run `kj --json whoami` once
+  through the `kaijutsu` MCP `shell` tool. Compare `context.context_id` and
+  `context.performer` with the attached context. Check its log for exactly one
+  shell call and result. Stop if the identities or counts differ.
+- **Managed `agy` binding.** The sidecar sets `KAIJUTSU_SIDECAR_CONTEXT` and
+  `KAIJUTSU_PARENT` to the full attached and bootstrap context IDs in the child
+  environment and in `mcpServers.env`. It also passes `KAIJUTSU_AGENT=agy-acp`,
+  `KAIJUTSU_SESSION` and, if specified, `KAIJUTSU_CHARACTER`. These names grant
+  no access. MCP checks the existing live binding instead of creating one.
+  Omit conflicting flags in global settings; `--parent` must match the full ID.
+  Managed launches require `--connect` and reject `--peer` and `--hook-socket`.
+  Other backends clear the managed marker. `--no-mcp` clears all five variables
+  but does not disable servers in the agent's own settings.
+- **Canceling an MCP request** stops waiting for the managed call. It does not
+  interrupt the whole turn or retract work the kernel already accepted. Check
+  the original operation before retrying.
 - **Two execution hosts.** The child ACP agent runs workspace reads, edits, and
   builds on the sidecar host in `--cwd`. The attached `kaijutsu` MCP `shell`
   tool executes kaish and `kj` commands on the Kaijutsu kernel.
@@ -58,7 +67,8 @@ approval ledger.
 - **Ledger bridge.** ACP `session/request_permission` requests call
   `kj session gate-tool --instance <backend>` (`agy`, `claude`, or `acp`).
   Pending asks appear in `kj ledger list` as `<instance>.<tool>` and are
-  answered through `kj ledger allow` / `kj ledger deny` (`--remember session`).
+  answered through `kj ledger allow` / `kj ledger deny`. Only a person using
+  a user key can make a standing allow rule with `--remember session`.
 - **Pass `--no-mcp` to skip `kaijutsu-mcp`.** When testing or wrapping an agent
   that supplies its own transport (including chaining another `kaijutsu-acp`),
   `--no-mcp` sends an empty `mcpServers` list in `session/new`.
@@ -71,7 +81,8 @@ approval ledger.
 tmux new-session -d -s 'agy-work' \
   kaijutsu-acp sidecar \
     --connect --host kernel.example.ts.net --port 2222 \
-    --character 'gemini' \
+    --key-file '/work/keys/worker' \
+    --character 'gemini' --parent 'console' \
     --backend agy \
     --label 'agy-work' \
     --cwd '/work/project' \
@@ -86,7 +97,23 @@ to `claude-agent-acp`. It cannot be combined with an explicit `-- <agent_cmd>`.
 Default child command:
 `agy acp --sandbox --disable-telemetry --include-default-customizations=false`
 
-Default mode: `auto`.
+Default mode: `auto`. The sidecar selects `gemini-4-neon` for the parent
+session. To choose another model, pass `--model '<id>'` before `--`. Use an
+exact value ID from the agent's ACP model selector, not its display name.
+
+After setting the mode, the sidecar requires one model selector that offers
+the ID and selects it if needed. It checks the selection after effort changes
+and before each prompt. A missing or ambiguous selector, a changed selector
+ID, or conflicting reports from the parent session stop the sidecar before
+the next prompt. Configuration updates for other ACP sessions do not change
+the parent selection. When the agent reports usage, the sidecar records it
+under the model ID confirmed before the prompt.
+
+The sidecar does not choose models for Antigravity's subagents. The parent
+context shows only the activity Antigravity forwards over ACP and calls
+through the attached MCP server. The managed server does not run the
+interactive transcript hook. A parent usage record does not identify a
+child's model or cost.
 
 ### Claude Agent ACP (`--backend claude`)
 
@@ -159,12 +186,17 @@ kj drive 'agy-work' --reset-effort --prompt 'continue routine edits'
 kj ping 'agy-work'
 kj interrupt --immediate 'agy-work'
 kj ledger list
-kj ledger allow '<ask-id>' --remember session
+kj ledger allow '<ask-id>'
 ```
 
 `kj drive --effort` supports `low`, `medium`, `high`, and `max` on sidecar
 contexts (`persistent` is refused). `max` selects the first advertised option
 among `xhigh`, `max`, and `high`.
+
+Plain `kj drift push '<ctx>' '<message>'` and direct `kj drive '<ctx>' --prompt
+'<brief>'` reach the active sidecar driver; send the result explicitly back to
+the named lead. Tracked `--assign` replies and automatic reply wakes are not
+supported on this client.
 
 ## Cache warmth heuristics
 

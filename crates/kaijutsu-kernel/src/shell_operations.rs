@@ -709,6 +709,41 @@ impl ShellOperationRegistry {
         ).optional()?)
     }
 
+    /// The ask still owning this commit submission, from question to settlement.
+    /// Redemption and notice reservation are atomic. Until a receipt exists,
+    /// an unprepared reservation owns the run; afterward only the receipt can
+    /// say whether it is still running. A prepared no-run notice (including
+    /// restart recovery) releases the submission without reviving the answer.
+    pub(crate) fn active_commit_ask_in(db: &KernelDb, context: ContextId, source: &str) -> KernelDbResult<Option<String>> {
+        let mut stmt = db.conn_for_ledger().prepare(
+            "SELECT a.request_id, a.exec_source FROM approvals a
+             LEFT JOIN approval_redemptions r ON r.request_id = a.request_id
+             LEFT JOIN execution_notifications n ON n.kind = 'approval' AND n.source_id = a.request_id
+             LEFT JOIN shell_operations o ON o.operation_id = COALESCE(
+                 (SELECT operation_id FROM shell_operations WHERE ask_id = a.request_id AND context_id = a.context_id),
+                 (SELECT operation_id FROM shell_operations WHERE output_block_id = a.output_block_id
+                     AND command_block_id = a.command_block_id AND context_id = a.context_id))
+             WHERE a.context_id = ?1 AND a.origin IN ('shell_gate', 'hook')
+               AND a.instance = 'builtin.shell' AND a.tool = 'shell'
+               AND a.exec_source IS NOT NULL AND a.auto_reason IS NULL
+               AND (a.status IN ('pending', 'claimed') OR (a.status = 'allowed' AND
+                   (r.request_id IS NULL
+                    OR (o.operation_id IS NOT NULL AND o.completed_at IS NULL)
+                    OR (o.operation_id IS NULL AND n.source_id IS NOT NULL
+                        AND n.message IS NULL AND n.block_id IS NULL AND n.suppressed_reason IS NULL))))
+             ORDER BY a.created_at, a.request_id",
+        )?;
+        let rows = stmt.query_map([context.as_bytes().as_slice()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        // Normalize only ownership matching, not the source bound to the proof.
+        for row in rows {
+            let (id, stored_source) = row?;
+            if stored_source.trim() == source.trim() { return Ok(Some(id)); }
+        }
+        Ok(None)
+    }
+
     /// Read the execution record without adding raw output to ordinary receipt polls.
     pub fn outcome(&self, id: &str, context: ContextId) -> OperationResult<Option<CommandOutcome>> {
         let json: Option<String> = self.db.lock().conn_for_ledger().query_row(

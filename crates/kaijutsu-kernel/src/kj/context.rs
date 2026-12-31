@@ -32,6 +32,8 @@ pub(crate) struct ContextArgs {
 pub(crate) struct ContextConfigArgs {
     #[arg(skip)]
     execution: Option<crate::execution::Binding>,
+    #[arg(skip)]
+    project: Option<String>,
     /// Working directory for the context's shell: an existing absolute
     /// directory. `create` defaults to the current context's cwd
     #[arg(long)]
@@ -96,11 +98,13 @@ enum ContextCommand {
         /// its lineage root
         #[arg(long)]
         supervisor: Option<String>,
-        /// Bind execution to a connected provider's SSH fingerprint. Requires operator
-        #[arg(long, requires = "workspace", conflicts_with = "cwd", value_name = "FINGERPRINT")]
+        /// Select a connected provider by fingerprint or unique label. Requires
+        /// operator. With this flag, --workspace names an export, not a project
+        #[arg(long, requires = "workspace", conflicts_with = "cwd", value_name = "PROVIDER")]
         execution: Option<String>,
-        /// Provider workspace label. The new shell starts at its root
-        #[arg(long, requires = "execution", value_name = "LABEL")]
+        /// Place a direct worker in a permitted project. With --execution,
+        /// start at the export root without joining a project
+        #[arg(long, conflicts_with = "cwd", value_name = "LABEL")]
         workspace: Option<String>,
         /// With --cwd: if the kernel cannot use that directory when the
         /// create runs, create as if --cwd were not given and say why. A
@@ -718,9 +722,11 @@ impl KjDispatcher {
     ) -> Result<Vec<String>, String> {
         // One transaction: a failure on a later field (an `--env` key is
         // validated at write time) must not leave an earlier one committed.
-        let changes = {
-            let guard = self.kernel_db().lock();
-            let applied = guard.in_transaction(|db| {
+        self.kernel_db().lock().in_transaction(|db| Self::write_context_config(db, target_id, cfg))
+            .map_err(|e| e.to_string())
+    }
+
+    fn write_context_config(db: &KernelDb, target_id: ContextId, cfg: &ContextConfig) -> KernelDbResult<Vec<String>> {
                 if let Some(guard) = &cfg.configure_guard {
                     let row = db.get_context(target_id)?.ok_or_else(|| {
                         crate::kernel_db::KernelDbError::NotFound(format!(
@@ -800,12 +806,6 @@ impl KjDispatcher {
                 }
 
                 Ok(changes)
-            });
-            applied.map_err(|e| e.to_string())?
-        };
-        // db lock released here
-
-        Ok(changes)
     }
 
     pub(crate) async fn dispatch_context(&self, argv: &[String], caller: &KjCaller) -> KjResult {
@@ -876,7 +876,9 @@ impl KjDispatcher {
                 boxed(|| self.context_archive_children(context.as_deref(), performer.as_deref(), caller)).await
             }
             ContextCommand::Create { character, name, parent, supervisor, execution, workspace, cwd_optional, isolated, mut config } => {
-                if let (Some(provider), Some(workspace)) = (execution, workspace) {
+                if execution.is_none() {
+                    config.project = workspace;
+                } else if let (Some(provider), Some(workspace)) = (execution, workspace) {
                     if let Err(e) = self.require_cap(caller, crate::mcp::Capability::Operator, "context create --execution") {
                         return e;
                     }
@@ -1403,7 +1405,14 @@ impl KjDispatcher {
             Ok(found) => found,
             Err(e) => return KjResult::Err(format!("kj context prompt: binding: {e}")),
         };
+        let project = match crate::llm::system_prompt::project_fact(
+            &self.kernel_db().lock(), self.kernel().execution(), target_id, caller.inv.context_id, caller.inv.actor_id,
+        ) {
+            Ok(fact) => fact,
+            Err(error) => return KjResult::Err(format!("kj context prompt: project: {error}")),
+        };
         let situational = crate::llm::SituationalContext {
+            project,
             context_id: Some(target_id),
             context_label: ctx_label.clone(),
             context_state: ctx_state,
@@ -1578,7 +1587,8 @@ impl KjDispatcher {
         committed_id: Option<&mut Option<ContextId>>,
     ) -> KjResult {
         let execution = config.execution.clone();
-        let cwd_only = execution.is_none() && config.sets_only_cwd();
+        let project_label = config.project.clone();
+        let cwd_only = execution.is_none() && project_label.is_none() && config.sets_only_cwd();
         let mut cfg: ContextConfig = config.into();
         let label_named = label.is_some();
 
@@ -1705,6 +1715,9 @@ impl KjDispatcher {
                     ),
                 },
             };
+            if project_label.is_some() && caller.inv.context_id != Some(context) {
+                return KjResult::Err("kj context create: --supervisor must be your current context for project placement".into());
+            }
             // By default, anyone may start an actor in a root's own console
             // (the gate's ask to the root is the control there), and a
             // context's own rc lifecycle may start one under itself, as it
@@ -1803,7 +1816,7 @@ impl KjDispatcher {
 
         // Without `--cwd`, the new context starts in the caller's cwd, as
         // `kj fork` does. A cwd that no longer resolves refuses the create.
-        if execution.is_none() && cfg.cwd_spec.is_none()
+        if execution.is_none() && project_label.is_none() && cfg.cwd_spec.is_none()
             && let Some(current) = caller.inv.context_id
         {
             if let Err(e) = self.kernel_db().lock().require_local_execution(current) {
@@ -1833,6 +1846,30 @@ impl KjDispatcher {
         if let Err(e) = self.resolve_context_config(&cfg, caller, cwd_check_context).await {
             return KjResult::Err(format!("kj context create: {e}"));
         }
+        let template = if project_label.is_some() && expect.is_none() {
+            let scripts = match crate::rc::create_script_pin(self.kernel().vfs(), &rc_dir).await {
+                Ok(scripts) if !scripts.is_empty() => scripts,
+                Ok(_) => return KjResult::Err("kj context create: the create lifecycle is empty".into()),
+                Err(e) => return KjResult::Err(format!("kj context create: {e}")),
+            };
+            Some(crate::rc::ExpectedCreate { performer, rc_dir: rc_dir.clone(), scripts })
+        } else {
+            None
+        };
+        let expect = expect.or(template.as_ref());
+        let mut project = match project_label.as_deref() {
+            Some(name) => {
+                if caller.cancel.is_cancelled() {
+                    return KjResult::Err("kj context create: project placement was cancelled".into());
+                }
+                match super::project_create::ProjectCreate::prepare(self, name, supervisor_ctx, performer, caller).await {
+                    Ok(project) => Some(project),
+                    Err(e) => return KjResult::Err(format!("kj context create: {e}")),
+                }
+            }
+            None => None,
+        };
+        let mut project_settings = None;
         let new_id = ContextId::new();
 
         // Resolve the performer before validating its model assignment. The
@@ -1903,7 +1940,10 @@ impl KjDispatcher {
                     None => {
                         let placement = CharacterPlacement::Start { performer, supervisor: Some(supervisor_ctx) };
                         insert_new_context_rows(db, &row, placement)?;
-                        if let Some(binding) = &execution {
+                        if let Some(project) = &project {
+                            project.insert(db, new_id)?;
+                            project_settings = Some(Self::write_context_config(db, new_id, &cfg)?);
+                        } else if let Some(binding) = &execution {
                             db.insert_execution_binding(new_id, binding)?;
                         } else {
                             db.start_actor_instance(new_id)?;
@@ -1934,14 +1974,18 @@ impl KjDispatcher {
             if let Err(e) = inserted {
                 return KjResult::Err(format!("kj context create: {e}"));
             }
+            if let Some(project) = &mut project {
+                project.committed(new_id);
+            }
             if let Some(slot) = committed_id {
                 *slot = Some(new_id);
             }
             crate::runtime::admission::ContextAdmission::for_inserted(&row)
         };
-        // A new child changed the supervisor's membership; wake any
-        // `kj context status --supervisor --wait` parked on it.
-        self.membership_changed();
+        // Project placement wakes the supervisor only after startup settles.
+        if project.is_none() {
+            self.membership_changed();
+        }
 
         // Register in DriftRouter
         {
@@ -1951,12 +1995,12 @@ impl KjDispatcher {
             }
         }
 
-        // Apply settable config (cwd, env, guardian) now that the row
-        // and drift handle exist. Validated above; only DB I/O errors surface
-        // here.
-        let config_changes = match self.apply_context_config(new_id, &cfg).await {
-            Ok(changes) => changes,
-            Err(e) => return KjResult::Err(format!("kj context create: {e}")),
+        let config_changes = match project_settings {
+            Some(changes) => changes,
+            None => match self.apply_context_config(new_id, &cfg).await {
+                Ok(changes) => changes,
+                Err(e) => return KjResult::Err(format!("kj context create: {e}")),
+            },
         };
 
         // Run rc create-lifecycle scripts after committing the context. Script
@@ -2065,6 +2109,14 @@ impl KjDispatcher {
             Err(e) => msg.push_str(&format!(
                 " — WARNING: could not read back which tools it has loaded: {e}"
             )),
+        }
+        if let Some(project) = &mut project {
+            if let Err(e) = project.activate(caller).await {
+                return KjResult::Err(format!("kj context create: project worker {} did not start: {e}", new_id.short()));
+            }
+            if let Some(name) = &project_label {
+                msg.push_str(&format!("\nProject: {name}"));
+            }
         }
         KjResult::ok_with_data(msg, serde_json::json!({
             "context_id": new_id.to_hex(),
@@ -6840,6 +6892,202 @@ pub(crate) mod tests {
             assert!(result.message().contains(path), "the refusal names {path}: {}", result.message());
         }
         assert!(d.kernel_db().lock().get_context_shell(ctx).unwrap().is_none(), "a refused cwd writes nothing");
+    }
+
+    async fn project_create_fixture() -> (std::sync::Arc<crate::kj::KjDispatcher>, crate::kj::KjCaller) {
+        let d = std::sync::Arc::new(test_dispatcher_rc().await);
+        d.set_self_arc();
+        d.kernel_db().lock().set_authority(std::sync::Arc::new(
+            crate::authority::AuthorityService::from_mounts(d.kernel().vfs().clone()),
+        ));
+        d.kernel().broker().set_kj_dispatcher(&d).await;
+        d.kernel().broker().set_db(d.kernel_db().clone()).await;
+        d.kernel().register_builtin_mcp_servers(d.block_store().clone(), d.kernel().file_cache().clone(), None, d.kernel_db().clone())
+            .await.unwrap();
+        let lead = PrincipalId::new();
+        let root = root_character(&d);
+        let console = register_context(&d, Some("owner"), None, root);
+        let seat = register_context(&d, Some("lead"), Some(console), lead);
+        {
+            let db = d.kernel_db().lock();
+            db.assign_test_review(console, Some(root), None).unwrap();
+            db.insert_character(&character_row(lead, "supervisor")).unwrap();
+            db.write_context_character(seat, lead, Some(console), None).unwrap();
+        }
+        let caller = performer_caller(&d, seat);
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::Supervise);
+        {
+            let mut db = d.kernel_db().lock();
+            db.upsert_context_binding(seat, &binding).unwrap();
+            let root = db.lineage_root(seat).unwrap();
+            let worker = seed_test_performer(&db);
+            let sql = db.conn_for_test_mut();
+            sql.execute_batch(r#"
+                INSERT INTO workspaces (workspace_id, label, created_by) VALUES (randomblob(16), 'demo', randomblob(16));
+                INSERT INTO workspace_projects (workspace_id, revision, defaults_json)
+                SELECT workspace_id, 1, '{"MODE":"original","CHANNEL":"stable"}' FROM workspaces WHERE label = 'demo';
+            "#).unwrap();
+            for performer in [lead, worker] {
+                sql.execute(
+                    "INSERT INTO workspace_project_use (workspace_id, lineage_root, performer, operations, grant_id)
+                     SELECT workspace_id, ?1, ?2, 0, randomblob(16) FROM workspace_projects",
+                    rusqlite::params![root.as_bytes().as_slice(), performer.as_bytes().as_slice()],
+                ).unwrap();
+            }
+            sql.execute(
+                "INSERT INTO workspace_project_place (workspace_id, lineage_root, placer, worker)
+                 SELECT workspace_id, ?1, ?2, ?3 FROM workspace_projects",
+                rusqlite::params![root.as_bytes().as_slice(), lead.as_bytes().as_slice(), worker.as_bytes().as_slice()],
+            ).unwrap();
+        }
+        (d, caller)
+    }
+
+    #[tokio::test]
+    async fn project_create_help_distinguishes_project_from_operator_export() {
+        let d = test_dispatcher().await;
+        let help = d.dispatch(&argv(&["context", "create", "--help"]), &test_caller()).await;
+        let text = help.message().to_ascii_lowercase();
+        assert!(help.is_ok() && text.contains("project") && text.contains("export") && text.contains("operator"), "{text}");
+    }
+
+    #[test]
+    fn project_create_uses_the_callers_grant_but_not_its_local_directory() {
+        crate::on_rc_thread(|| async {
+            let (d, caller) = project_create_fixture().await;
+            let lead = caller.inv.context_id.unwrap();
+            set_cwd(&d, lead, "/work/missing");
+            let args = argv(&["context", "create", TEST_PERFORMER, "--workspace", "demo", "--env", "MODE=explicit"]);
+            let result = d.dispatch(&args, &caller).await;
+            assert!(result.is_ok(), "{result:?}");
+            let id = d.kernel_db().lock().resolve_context(TEST_PERFORMER).unwrap();
+            assert!(d.kernel().admit_context(id).is_ok());
+            let db = d.kernel_db().lock();
+            assert_eq!(db.supervisor_of(id).unwrap(), Some(lead));
+            assert_eq!(db.project_access(id).unwrap().unwrap().operations, 0);
+            assert!(db.get_context_shell(id).unwrap().and_then(|s| s.cwd).is_none());
+            assert!(db.execution_binding(id).unwrap().is_none());
+            assert!(db.require_local_execution(id).is_err());
+            let env = db.get_context_exports(id).unwrap();
+            assert!(env.iter().any(|v| v.key == "MODE" && v.value == "explicit"));
+            assert!(env.iter().any(|v| v.key == "CHANNEL" && v.value == "stable"));
+            assert!(!db.get_context_binding(id).unwrap().unwrap().has_authority("operator"));
+        });
+    }
+
+    #[test]
+    fn project_create_refuses_bad_overrides_and_indirect_placement_before_insert() {
+        crate::on_rc_thread(|| async {
+            let (d, caller) = project_create_fixture().await;
+            let count = || d.kernel_db().lock().list_all_contexts().unwrap().len();
+            let before = count();
+            for (flag, value) in [("--env", "HOME=/work/host"), ("--env", "KJ_TURN=test"),
+                ("--env", "SSH_AUTH_SOCK=/work/socket"), ("--cwd", "/work"), ("--supervisor", "owner")] {
+                let result = d.dispatch(&argv(&["context", "create", TEST_PERFORMER, "--workspace", "demo", flag, value]), &caller).await;
+                let expected = if flag == "--env" { value.split('=').next().unwrap() } else { flag };
+                assert!(!result.is_ok() && result.message().contains(expected), "{flag} {value}: {result:?}");
+                assert_eq!(count(), before);
+            }
+            d.kernel_db().lock().conn_for_test_mut().execute("DELETE FROM workspace_project_place", []).unwrap();
+            let mut errors = Vec::new();
+            for label in ["demo", "unknown"] {
+                let result = d.dispatch(&argv(&["context", "create", TEST_PERFORMER, "--workspace", label]), &caller).await;
+                assert!(!result.is_ok() && result.message().contains("project"), "{result:?}");
+                errors.push(result.message().replace(label, "<label>"));
+                assert_eq!(count(), before);
+            }
+            assert_eq!(errors[0], errors[1]);
+        });
+    }
+
+    #[test]
+    fn project_create_rechecks_placement_after_a_successful_lifecycle() {
+        crate::on_rc_thread(|| async {
+            let (d, caller) = project_create_fixture().await;
+            d.kernel_db().lock().conn_for_test_mut().execute_batch(
+                "CREATE TEMP TRIGGER revoke_at_startup AFTER UPDATE OF finished_at ON rc_runs
+                 WHEN NEW.verb = 'create' AND NEW.finished_at IS NOT NULL AND NEW.outcome = 'ok'
+                  AND EXISTS (SELECT 1 FROM context_project WHERE context_id = NEW.context_id AND pending_create = 1)
+                 BEGIN DELETE FROM workspace_project_place; END;",
+            ).unwrap();
+            let result = d.dispatch(&argv(&["context", "create", TEST_PERFORMER, "--workspace", "demo"]), &caller).await;
+            assert!(!result.is_ok() && result.message().contains("placement changed"), "{result:?}");
+            let child = d.kernel_db().lock().list_all_contexts().unwrap().into_iter()
+                .find(|r| r.label.as_deref() == Some(TEST_PERFORMER)).unwrap();
+            assert!(child.is_archived());
+            assert!(d.kernel().admit_context(child.context_id).is_err());
+        });
+    }
+
+    #[test]
+    fn project_create_interrupted_during_rc_keeps_the_worker_inert() {
+        crate::on_rc_thread(|| async {
+            use std::time::Duration;
+            for drop_request in [false, true] {
+                let (d, caller) = project_create_fixture().await;
+                install_rc_script_file(&d, "/config/rc/actor/create/S99-hold.kai",
+                    "kj block create --role system --kind notification --content startup-marker; sleep 10").await;
+                let args = argv(&["context", "create", TEST_PERFORMER, "--workspace", "demo"]);
+                let mut create = Box::pin(d.dispatch(&args, &caller));
+                let id = tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut inspect = tokio::time::interval(Duration::from_millis(5));
+                    loop {
+                        tokio::select! {
+                            result = &mut create => panic!("create returned before interruption: {result:?}"),
+                            _ = inspect.tick() => {
+                                let child = d.kernel_db().lock().find_context_by_label(TEST_PERFORMER).unwrap();
+                                if let Some(row) = child
+                                    && d.block_store().block_snapshots(row.context_id).unwrap_or_default().iter()
+                                        .any(|block| block.content == "startup-marker")
+                                {
+                                    break row.context_id;
+                                }
+                            }
+                        }
+                    }
+                }).await.expect("the last create script reached its marker");
+                assert!(d.kernel().admit_context(id).is_err(), "the worker cannot run while create is pending");
+                assert!(d.kernel_db().lock().project_access(id).is_err());
+                if drop_request {
+                    drop(create);
+                } else {
+                    caller.cancel.cancel();
+                    let result = tokio::time::timeout(Duration::from_secs(2), create).await.expect("create stopped");
+                    assert!(!result.is_ok() && result.message().contains("cancel"), "{result:?}");
+                }
+                assert!(d.kernel_db().lock().get_context(id).unwrap().unwrap().is_archived());
+                assert!(d.kernel_db().lock().promote_context(id).is_err());
+                assert!(d.kernel().admit_context(id).is_err());
+                assert!(d.kernel_db().lock().project_access(id).is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn project_create_never_activates_failed_or_cancelled_workers() {
+        crate::on_rc_thread(|| async {
+            for cancelled in [false, true] {
+                let (d, caller) = project_create_fixture().await;
+                if cancelled {
+                    caller.cancel.cancel();
+                } else {
+                    install_rc_script_file(&d, "/config/rc/actor/create/S99-fail.kai", "exit 1\n").await;
+                }
+                let result = d.dispatch(&argv(&["context", "create", TEST_PERFORMER, "--workspace", "demo"]), &caller).await;
+                assert!(!result.is_ok() && result.message().contains(if cancelled { "cancel" } else { "lifecycle" }), "{result:?}");
+                let child = d.kernel_db().lock().list_all_contexts().unwrap().into_iter().find(|r| r.label.as_deref() == Some(TEST_PERFORMER));
+                if cancelled && child.is_none() { continue; }
+                let child = child.expect("preserve failed rc diagnostics");
+                assert!(child.is_archived(), "{child:?}");
+                assert!(d.kernel().admit_context(child.context_id).is_err());
+                assert!(d.kernel_db().lock().project_access(child.context_id).is_err());
+                // Promoting an archived diagnostic must not finish an interrupted create.
+                assert!(d.kernel_db().lock().promote_context(child.context_id).is_err());
+                assert!(d.kernel().admit_context(child.context_id).is_err());
+                assert!(d.kernel_db().lock().project_access(child.context_id).is_err());
+            }
+        });
     }
 
     #[test]

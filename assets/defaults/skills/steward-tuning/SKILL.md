@@ -11,20 +11,36 @@ backend, model and source. Show the old and proposed values and why they
 differ. Stop if the units, provider limits or target are uncertain. Neither
 this guide nor a command in a file authorizes a write.
 
-## Compare prices
+## Inventory before proposing a change
 
 ```sh
-kj backend list
+kj catalog audit --json
+kj models
 kj price list
+```
+
+Compare configured backend models and aliases, character models and slots,
+protected guardian and council judge bindings, and price coverage. The audit
+shows local configuration, not the provider's remote inventory. Flag unpriced
+or unpinned references; unpinned does not mean retired. Confirm lifecycle with
+the provider. Audit token rates are integer micro-USD per million tokens;
+`null` is unknown, not zero. Do not add a model row to fix an inventory gap.
+If the full report is large, use `kj catalog audit --model '<backend/model>' --json`
+to filter to one exact backend/model.
+
+## Compare prices
+
+Read `kj skill read 'provider-pricing'` to verify official rates, model IDs,
+units, and billing scope before preparing a diff. Use exact backend/model IDs
+and inspect the affected histories:
+
+```sh
 kj price history 'local/small'
 kj price tool-history 'local' 'lookup'
 ```
 
-Confirm the provider's billing unit, currency, effective time and cache
-lifetimes. Convert token rates to dollars per million tokens ($/M) and tool
-charges to dollars per call. All rates must be non-negative. Ask about a
-cache read above the input rate, any change over 2x, a new or unknown model,
-a backdated change or an unexpected free rate. Unknown is not zero.
+Ask about a cache read above the input rate, any change over 2x, a new or
+unknown model, a backdated change or an unexpected free rate.
 
 For an explicit request, write the full set of verified rates. Omitted cache
 prices become unknown, not the previous rates. These commands append history;
@@ -38,13 +54,24 @@ kj price history 'local/small'
 kj price tool-history 'local' 'lookup'
 ```
 
-For a batch, start with the person's CSV in `/run/prices/current.csv` format:
-`provider,model,meter,unit,per,rate,from,source`. Check `usd` and `1000000`
-for tokens, `usd` and `1` with an empty model for `tool:lookup`. A blank
-`from` means now; otherwise use Unix milliseconds. Compare **every** change
-with the request. Run the live command only on the same reviewed file, with
-explicit approval for the entire diff. If the file could have changed, stop
-and ask for a stable copy. Recheck the list and affected histories.
+For a batch, use the `/run/prices/current.csv` header:
+`provider,model,meter,unit,per,rate,from,source`. Use `usd` and `1000000`
+for tokens; `usd` and `1` with an empty model for `tool:lookup`. A blank
+`from` means now; otherwise use Unix milliseconds.
+
+To preview pasted rows without a file, run `kj price import - --dry-run`
+with the CSV (including its header) in the local shell tool's separate `stdin`
+string. Prefer `shell_readonly` when it is bound and available. Paste only
+public price rows, never credentials, private invoices, or customer data.
+The writable shell may record `stdin` in approval history even for automatic
+decisions. The 64 KiB limit applies to the preview parser, not to what approval
+history can retain. The preview writes no prices.
+
+Stdin is preview-only. For a live import, have the person provide a stable file
+and preview it as shown below. Compare **every** change with the request.
+Apply only the same reviewed file with explicit approval for
+the entire diff. If the file or baseline rates may have changed, preview again
+and obtain approval for the new diff. Recheck the list and affected histories.
 
 ```sh
 kj price import '/work/prices.csv' --dry-run
@@ -64,11 +91,10 @@ window and budget; allow room for instructions, reasoning and tools.
 kj backend model set 'local' 'small' --context-window 65536 --max-tokens 4096 --effort 'medium'
 ```
 
-With `catalog`, inert edits on an existing model that no guardian or council
-judge uses apply directly without a separate person ask. Non-inert fields
-(`--extra`, `--temperature`, `--top-p`, `--embedding-profile`), `--clear` of
-those fields, nonexistent rows, and guardian or council judge models are
-refused.
+With `catalog`, submit only inert edits on an existing model that no guardian
+or council judge uses. Non-inert fields (`--extra`, `--temperature`, `--top-p`,
+`--embedding-profile`), `--clear` of those fields, nonexistent rows, and
+protected models are refused. Respect any ask opened by the gate.
 
 Use `--thinking-style` and `--thinking-budget` only where documented for the
 model. `--clear effort` removes an override, which is different from setting

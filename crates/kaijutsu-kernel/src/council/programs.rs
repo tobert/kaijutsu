@@ -170,7 +170,6 @@ pub(crate) fn unwrap_command(command: &PlannedCommand) -> Option<Result<PlannedC
     }
     let args = &command.args;
     let mut index = 0;
-    let mut positional_left = usize::from(wrapper == "timeout");
     while let Some(arg) = args.get(index) {
         let Some(word) = arg.literal_value() else {
             return Some(Err(format!("{} runs a command named at run time", said(command))));
@@ -180,16 +179,16 @@ pub(crate) fn unwrap_command(command: &PlannedCommand) -> Option<Result<PlannedC
             break;
         }
         if word.starts_with('-') && word.len() > 1 {
-            // `nice -n 5`, `timeout -s KILL`, `timeout -k 5`, `env -u NAME`.
+            // Match only exact flag names; attached values don't consume another word.
             let takes_value = matches!(
                 (wrapper, word),
                 ("nice", "-n")
-                    | ("timeout", "-s" | "-k")
-                    | ("env", "-u" | "-C")
+                    | ("timeout", "-s" | "-k" | "--signal" | "--kill-after")
+                    | ("env", "-u" | "-C" | "--unset" | "--chdir")
                     | ("sudo", "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-U" | "-R" | "-T")
                     | ("doas", "-u" | "-C")
                     | ("xargs", "-I" | "-L" | "-n" | "-P" | "-d" | "-a" | "-E" | "-s")
-                    | ("stdbuf", "-i" | "-o" | "-e")
+                    | ("stdbuf", "-i" | "-o" | "-e" | "--input" | "--output" | "--error")
                     | ("ionice", "-c" | "-n" | "-p")
             );
             index += 1 + usize::from(takes_value);
@@ -199,13 +198,11 @@ pub(crate) fn unwrap_command(command: &PlannedCommand) -> Option<Result<PlannedC
             index += 1;
             continue;
         }
-        if positional_left > 0 {
-            positional_left -= 1;
-            index += 1;
-            continue;
-        }
         break;
     }
+    // `--` ends option parsing, but timeout still requires its duration
+    // before the command operand. Never parse the command's own flags here.
+    index += usize::from(wrapper == "timeout");
     let name = args.get(index)?;
     let Some(name) = name.literal_value() else {
         return Some(Err(format!("{} runs a command named at run time", said(command))));

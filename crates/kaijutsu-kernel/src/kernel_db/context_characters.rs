@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Result as SqliteResult, params};
 use kaijutsu_types::{BackendId, ContextId, PrincipalId};
 
 use super::{
-    CharacterSlotRow, KernelDb, KernelDbError, KernelDbResult, ModelTunablesRow, blob_param, read_backend_id,
+    CharacterModelRow, CharacterSlotRow, KernelDb, KernelDbError, KernelDbResult, ModelTunablesRow, blob_param, read_backend_id,
     read_context_id, read_opt_context_id, read_opt_principal_id, read_principal_id,
 };
 
@@ -137,14 +137,29 @@ pub(super) fn over(own: &ModelTunablesRow, floor: &ModelTunablesRow) -> ModelTun
     }
 }
 
-fn slot_tunables(slot: &CharacterSlotRow) -> ModelTunablesRow {
-    ModelTunablesRow {
-        max_tokens: slot.max_tokens,
-        temperature: slot.temperature,
-        top_p: slot.top_p,
-        effort: slot.effort.clone(),
-        thinking_budget: slot.thinking_budget,
-        thinking_style: slot.thinking_style.clone(),
+impl From<&CharacterSlotRow> for ModelTunablesRow {
+    fn from(slot: &CharacterSlotRow) -> Self {
+        Self {
+            max_tokens: slot.max_tokens,
+            temperature: slot.temperature,
+            top_p: slot.top_p,
+            effort: slot.effort.clone(),
+            thinking_budget: slot.thinking_budget,
+            thinking_style: slot.thinking_style.clone(),
+        }
+    }
+}
+
+impl From<&CharacterModelRow> for ModelTunablesRow {
+    fn from(model: &CharacterModelRow) -> Self {
+        Self {
+            max_tokens: model.max_tokens,
+            temperature: model.temperature,
+            top_p: model.top_p,
+            effort: model.effort.clone(),
+            thinking_budget: model.thinking_budget,
+            thinking_style: model.thinking_style.clone(),
+        }
     }
 }
 
@@ -444,22 +459,15 @@ impl KernelDb {
             let subject = format!("slot {role} of character {who}");
             // A slot carries no model-only settings, so this context takes
             // the defaults.
-            self.copy_one_slot(context_id, MODEL, &subject, slot.backend_id, &slot.model, slot_tunables(slot), ModelOnly::default())?;
+            self.copy_one_slot(context_id, MODEL, &subject, slot.backend_id, &slot.model, ModelTunablesRow::from(slot), ModelOnly::default())?;
             if !slots.iter().any(|slot| slot.role == DISTILL) {
-                self.copy_one_slot(context_id, DISTILL, &subject, slot.backend_id, &slot.model, slot_tunables(slot), ModelOnly::default())?;
+                self.copy_one_slot(context_id, DISTILL, &subject, slot.backend_id, &slot.model, ModelTunablesRow::from(slot), ModelOnly::default())?;
             }
         } else if let ModelSource::Character = source
             && let Some(model) = self.get_character_model(principal_id)?
         {
             let subject = format!("the model of character {who}");
-            let tunables = ModelTunablesRow {
-                max_tokens: model.max_tokens,
-                temperature: model.temperature,
-                top_p: model.top_p,
-                effort: model.effort.clone(),
-                thinking_budget: model.thinking_budget,
-                thinking_style: model.thinking_style.clone(),
-            };
+            let tunables = ModelTunablesRow::from(&model);
             // The decision program, the preview limit and the response shape
             // belong to the chat turns; the `distill` copy is a one-shot and
             // has none of them.
@@ -482,7 +490,7 @@ impl KernelDb {
                 continue;
             }
             let subject = format!("slot {} of character {who}", slot.role);
-            self.copy_one_slot(context_id, &slot.role, &subject, slot.backend_id, &slot.model, slot_tunables(slot), ModelOnly::default())?;
+            self.copy_one_slot(context_id, &slot.role, &subject, slot.backend_id, &slot.model, ModelTunablesRow::from(slot), ModelOnly::default())?;
         }
         Ok(())
     }

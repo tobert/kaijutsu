@@ -250,6 +250,11 @@ pub(super) async fn act(
     } else {
         app.ask_card_takes_key(Instant::now())
     };
+    // Once the held edit ends, a later chord opening a command bar must not
+    // give the old anchor back to compose. Keep it in copy mode.
+    if app.scroll_focus() == Some(copy::Focus::Copy) {
+        app.focus_transcript_copy();
+    }
     // An armed ask card keeps its own a/A/d/v/Esc; the scrolled view waits under it.
     if scrolled_takes_key(app, card_owns_key, keys, &key) {
         if scrolled_key(app, &key, term_lock, width) == ScrolledKey::Handled {
@@ -317,11 +322,19 @@ pub(super) async fn act(
         Intent::Interrupt => {
             interrupt_ctrl_c(bridge, app, interrupt_ladder).await;
         }
-        Intent::InputKey(key) => match tail_key(app, &key, width) {
-            TailKey::Draft => compose_key(bridge, app, key, feeds, term_lock).await?,
-            // The tail is already on screen; there is nothing below it.
-            TailKey::Nothing => {}
-            TailKey::LeaveTail(step) => leave_tail(app, width, step),
+        Intent::InputKey(key) => match draft_key(app, &key) {
+            DraftKey::Edit => compose_key(bridge, app, key, feeds, term_lock).await?,
+            DraftKey::Escape => {
+                if app.scroll_focus() == Some(copy::Focus::Compose) {
+                    app.snap_transcript();
+                }
+                compose_key(bridge, app, key, feeds, term_lock).await?;
+            }
+            DraftKey::Up(step) if app.following() => leave_tail(app, width, step),
+            DraftKey::Up(step) => scroll_while_editing(app, width, step, -1),
+            DraftKey::Down(step) if !app.following() => scroll_while_editing(app, width, step, 1),
+            // The live tail is already on screen; there is nothing below it.
+            DraftKey::Down(_) => {}
         },
         // `Ctrl+Z` opens the active context's kernel kaish REPL asynchronously
         // (swapping conversation for REPL while keeping the status bar and Ctrl+A chords).
@@ -356,11 +369,10 @@ pub(super) async fn act(
         Intent::OpenDiff => act_open_diff(app, width),
         Intent::OpenScore => super::surfaces::act_open_score(app, width),
         Intent::CopyMode => match app.current {
-            // Already off the tail: the chord is where the reader is, not a
-            // second entry that would re-anchor them at the live tail.
-            Some(_) if !app.following() => app.clear_notice(),
             Some(_) => {
-                leave_tail(app, width, Step::Still);
+                if !app.focus_transcript_copy() {
+                    leave_tail(app, width, Step::Still);
+                }
                 app.clear_notice();
             }
             None => app.note("no context to read"),
@@ -409,7 +421,8 @@ pub(super) async fn act(
 /// Whether the scrolled transcript claims `key` for copy mode.
 /// Yields to armed ask cards, `Ctrl+A` prefix/chords, and `Ctrl+O` fold toggle.
 fn scrolled_takes_key(app: &App, card_owns_key: bool, keys: &Keys, key: &crossterm::event::KeyEvent) -> bool {
-    app.scrolled().is_some() && !card_owns_key && !keys.claims(key) && !Keys::toggles_fold(key)
+    app.scroll_focus() == Some(copy::Focus::Copy)
+        && !card_owns_key && !keys.claims(key) && !Keys::toggles_fold(key)
 }
 
 /// Whether the scrolled transcript handled a key or snapped back to the tail.
@@ -478,46 +491,49 @@ fn scrolled_key(
     }
 }
 
-/// How far leaving the live tail scrolls.
+/// How far a transcript gesture moves the view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     /// `Ctrl+A [`: the same rows, now under copy mode's keys.
     Still,
-    /// `Up`, which is also one third of a wheel tick.
     Line,
-    /// `PageUp`.
     Page,
 }
 
-/// What a key means while the transcript is on the live tail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TailKey {
-    /// The draft's, as ever.
-    Draft,
-    /// Nothing to do: the tail is already what is on screen.
-    Nothing,
-    /// Leave the tail and scroll.
-    LeaveTail(Step),
+impl Step {
+    fn rows(self, page: usize) -> isize {
+        match self {
+            Self::Still => 0,
+            Self::Line => 1,
+            Self::Page => page as isize,
+        }
+    }
 }
 
-/// `Up` at the top edge of the draft scrolls the transcript; `Down` at the
-/// live tail does nothing (handles both typed arrows and wheel-as-arrows uniformly).
-fn tail_key(app: &mut App, key: &crossterm::event::KeyEvent, width: u16) -> TailKey {
-    use crossterm::event::KeyCode;
-    // The `:` bar keeps `Up` and `Down` for its own history.
+/// What a key means when the draft, not copy mode, owns input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftKey {
+    Edit,
+    Escape,
+    Up(Step),
+    Down(Step),
+}
+
+fn draft_key(app: &mut App, key: &KeyEvent) -> DraftKey {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    // The command bar keeps its keys, including arrows for `:` history.
     if app.compose.command_line().is_some() {
-        return TailKey::Draft;
+        return DraftKey::Edit;
     }
     match key.code {
-        // Measured in the draft's *drawn* rows, not its logical lines: a
-        // one-line draft wider than the screen has rows above and below the
-        // cursor, and an `Up` from one of them belongs to the draft. A
-        // one-row draft is the common case, so every `Up` scrolls.
-        KeyCode::Up if app.compose.cursor_on_first_row(width) => TailKey::LeaveTail(Step::Line),
-        KeyCode::PageUp => TailKey::LeaveTail(Step::Page),
-        KeyCode::Down if app.compose.cursor_on_last_row(width) => TailKey::Nothing,
-        KeyCode::PageDown => TailKey::Nothing,
-        _ => TailKey::Draft,
+        // Alternate scroll sends ordinary arrows. Let vi move between real
+        // draft lines; a soft wrap is paint only and vi cannot move across it.
+        KeyCode::Up if app.compose.cursor_line_edges().0 => DraftKey::Up(Step::Line),
+        KeyCode::Down if app.compose.cursor_line_edges().1 => DraftKey::Down(Step::Line),
+        KeyCode::PageUp => DraftKey::Up(Step::Page),
+        KeyCode::PageDown => DraftKey::Down(Step::Page),
+        KeyCode::Esc if key.modifiers == KeyModifiers::NONE => DraftKey::Escape,
+        _ => DraftKey::Edit,
     }
 }
 
@@ -527,20 +543,38 @@ fn tail_key(app: &mut App, key: &crossterm::event::KeyEvent, width: u16) -> Tail
 fn leave_tail(app: &mut App, width: u16, step: Step) {
     let page = render::transcript_height(app, width);
     let mut view = copy::Scrolled::entering(page);
-    match step {
-        Step::Still => {}
-        Step::Line => view.scroll(-1),
-        Step::Page => view.scroll(-(page as isize)),
-    }
-    // Settled here rather than on the first frame, so the readout the band
-    // draws next says where the reader is instead of `line 0/0`.
     let index = render::row_index(app, width);
+    if step != Step::Still && app.compose.is_inserting() {
+        // If the whole transcript fits, there is no older viewport to hold.
+        // Keep following so the next message remains visible.
+        if index.total() <= page && app.transcript().is_some() {
+            return;
+        }
+        view.focus = copy::Focus::Compose;
+    }
+    view.scroll(-step.rows(page));
+    // Settle before another key can act on the anchor, even before a frame.
     view.settle(&index, page);
     // The place belongs to the context on screen. A context whose feed
     // ended has no transcript to place a reader in and renders nothing at
     // all, so say so rather than drop the gesture.
     if !app.set_scrolled(view) {
         app.note("no transcript here; Ctrl+A <digit> reattaches");
+    }
+}
+
+/// Scroll the held view without moving the draft cursor or entering copy mode.
+fn scroll_while_editing(app: &mut App, width: u16, step: Step, direction: isize) {
+    if app.scroll_focus() != Some(copy::Focus::Compose) {
+        return;
+    }
+    let page = render::transcript_height(app, width);
+    let index = render::row_index(app, width);
+    let Some(view) = app.scrolled_mut() else { return };
+    view.scroll(direction * step.rows(page));
+    let top = view.settle(&index, page);
+    if direction > 0 && top == index.total().saturating_sub(page) {
+        app.snap_transcript();
     }
 }
 
@@ -1062,59 +1096,48 @@ mod tests {
         assert!(scrolled_takes_key(&app, false, &keys, &j), "a motion is the view's");
     }
 
-    /// `Up` at the top edge of the draft scrolls the transcript; `Down` at the live tail does nothing.
     #[test]
-    fn up_scrolls_only_once_the_drafts_cursor_is_on_its_first_line() {
+    fn arrows_scroll_only_at_the_drafts_logical_edges() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         let mut app = App::new("ann");
 
-        // A one-row draft is the common case, so every `Up` scrolls.
-        assert_eq!(tail_key(&mut app, &up, 80), TailKey::LeaveTail(Step::Line));
-        assert_eq!(tail_key(&mut app, &down, 80), TailKey::Nothing, "the tail is already on screen");
+        assert_eq!(draft_key(&mut app, &up), DraftKey::Up(Step::Line));
+        assert_eq!(draft_key(&mut app, &down), DraftKey::Down(Step::Line));
 
-        // Inside a taller draft `Up` moves the draft's cursor first, as vim
-        // does, and scrolls once it is on the first row.
         app.compose.load_draft("one\ntwo");
-        assert_eq!(tail_key(&mut app, &up, 80), TailKey::Draft);
-        assert_eq!(tail_key(&mut app, &down, 80), TailKey::Nothing, "the cursor is on the last row");
+        assert_eq!(draft_key(&mut app, &up), DraftKey::Edit);
+        assert_eq!(draft_key(&mut app, &down), DraftKey::Down(Step::Line));
         app.compose.press(up);
         assert!(app.compose.cursor_on_first_row(80), "the draft's own cursor moved up");
-        assert_eq!(tail_key(&mut app, &up, 80), TailKey::LeaveTail(Step::Line));
-        assert_eq!(tail_key(&mut app, &down, 80), TailKey::Draft, "there is a draft row below");
+        assert_eq!(draft_key(&mut app, &up), DraftKey::Up(Step::Line));
+        assert_eq!(draft_key(&mut app, &down), DraftKey::Edit, "there is a draft line below");
     }
 
-    /// The rows are the drawn ones, not the logical lines: one long line
-    /// wraps, and an `Up` from a continuation row belongs to the draft.
     #[test]
-    fn a_wrapped_one_line_draft_keeps_its_own_arrows() {
+    fn a_wrapped_one_line_draft_has_no_vertical_vi_motion() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         let mut app = App::new("ann");
-        // One logical line, three rows at twenty columns; `load_draft` rests
-        // the cursor on the last character.
         app.compose.load_draft(&"x".repeat(50));
-        assert_eq!(app.compose.cursor_visual_row(20).1, 3, "three drawn rows");
-        assert_eq!(tail_key(&mut app, &up, 20), TailKey::Draft, "a continuation row is the draft's");
-        assert_eq!(tail_key(&mut app, &down, 20), TailKey::Nothing, "the last row");
+        assert_eq!(app.compose.cursor_visual_row(20), (2, 3), "at the end of three drawn rows");
+        assert_eq!(draft_key(&mut app, &up), DraftKey::Up(Step::Line));
 
-        // `0` reaches the first drawn row (modalkit's `Up` is logical-line).
         app.compose.press(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
         assert!(app.compose.cursor_on_first_row(20), "on the first drawn row now");
-        assert_eq!(tail_key(&mut app, &up, 20), TailKey::LeaveTail(Step::Line));
-        assert_eq!(tail_key(&mut app, &down, 20), TailKey::Draft, "rows below it in the draft");
+        assert_eq!(draft_key(&mut app, &down), DraftKey::Down(Step::Line));
     }
 
     #[test]
-    fn the_page_keys_leave_the_tail_upward_and_do_nothing_downward() {
+    fn the_page_keys_scroll_the_transcript_by_a_page() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = App::new("ann");
         let page_up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
         let page_down = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
-        assert_eq!(tail_key(&mut app, &page_up, 80), TailKey::LeaveTail(Step::Page));
-        assert_eq!(tail_key(&mut app, &page_down, 80), TailKey::Nothing);
+        assert_eq!(draft_key(&mut app, &page_up), DraftKey::Up(Step::Page));
+        assert_eq!(draft_key(&mut app, &page_down), DraftKey::Down(Step::Page));
     }
 
     /// The `:` bar keeps `Up` and `Down` for its own history.
@@ -1123,8 +1146,8 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = App::new("ann");
         app.compose.press(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
-        assert_eq!(tail_key(&mut app, &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 80), TailKey::Draft);
-        assert_eq!(tail_key(&mut app, &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 80), TailKey::Draft);
+        assert_eq!(draft_key(&mut app, &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)), DraftKey::Edit);
+        assert_eq!(draft_key(&mut app, &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)), DraftKey::Edit);
     }
 
     /// Leaving the tail anchors the view where it already is, so the screen
@@ -1332,5 +1355,281 @@ mod tests {
         let seat = body(include_str!("seat.rs"), "close_and_demote");
         assert!(seat.contains("bridge.execute_kj_quiet("), "{seat}");
         assert!(!seat.contains("bridge.execute_kj("), "`Ctrl+A q` authors no blocks");
+    }
+
+    fn scrolling_app(history: u64) -> App {
+        use kaijutsu_types::{BlockId, BlockSnapshot, PrincipalId, Role};
+        let id = ContextId::new();
+        let mut app = App::new("ann");
+        app.screen_rows = 24;
+        watched(&mut app, id);
+        let principal = PrincipalId::new();
+        let blocks = (1..=history).map(|seq| {
+            let role = if seq % 2 == 0 { Role::User } else { Role::Model };
+            BlockSnapshot::text(BlockId::new(id, principal, seq), None, role, format!("transcript line {seq}"))
+        }).collect();
+        let view = app.views.get_mut(&id).expect("watched context");
+        view.mirror.apply_snapshot(blocks, 1).expect("snapshot applies");
+        view.auto_fold();
+        app.switch_to(id);
+        app
+    }
+
+    /// `Up` (and the wheel, which alternate scroll turns into `Up` presses) in
+    /// INSERT at the end of one long soft-wrapped draft line scrolls the
+    /// transcript and leaves the draft cursor alone. Checking the visual row
+    /// catches the logical-line mistake, where modalkit's `Up` either moves
+    /// the draft cursor or does nothing and the transcript stays on the tail.
+    #[tokio::test]
+    async fn up_from_insert_at_the_end_of_a_long_wrapped_line_scrolls_without_moving_the_draft_cursor() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let width = 40;
+        let mut app = scrolling_app(80);
+
+        let bridge = KernelBridge::never_answers_for_test();
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let term_lock = TermLock::default();
+        let mut key_state = KeyState::new();
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // One logical line that soft-wraps across several drawn rows; `a`
+        // enters INSERT with the cursor after the last character.
+        app.compose.load_draft(&"x".repeat(160));
+        act(&bridge, &mut app, &mut key_state, press(KeyCode::Char('a')), &mut feeds, &term_lock, width)
+            .await
+            .expect("enter INSERT");
+        assert_eq!(app.compose.mode_banner(), "-- INSERT --");
+        let (cursor_row, draft_rows) = app.compose.cursor_visual_row(width);
+        assert!(draft_rows > 1, "the draft line soft-wraps: {draft_rows} drawn rows");
+        assert_eq!(cursor_row + 1, draft_rows, "the insert cursor is on the last drawn row");
+        let draft_before = app.compose.text();
+        let cursor_before = app.compose.cursor();
+        let cell_before = app.compose.cursor_cell(width);
+        let total = render::row_index(&mut app, width).total();
+        let height = render::transcript_height(&mut app, width);
+        assert!(total > height + 1, "enough transcript rows to scroll: {total} rows in {height}");
+        assert!(app.following(), "the reader begins on the live tail");
+
+        act(&bridge, &mut app, &mut key_state, press(KeyCode::Up), &mut feeds, &term_lock, width)
+            .await
+            .expect("Up is handled");
+
+        assert!(!app.following(), "Up from INSERT really scrolls off the tail");
+        {
+            let view = app.scrolled().expect("the transcript is scrolled");
+            assert_eq!(view.reader_row(), total - 2, "one Up scrolls one row off the live tail");
+        }
+        assert_eq!(app.compose.text(), draft_before, "Up does not edit the draft");
+        assert_eq!(app.compose.cursor(), cursor_before, "Up does not move the draft cursor");
+        assert_eq!(app.compose.cursor_cell(width), cell_before, "the draft cursor stays at the same cell");
+        assert_eq!(app.compose.mode_banner(), "-- INSERT --", "the draft stays in INSERT");
+    }
+
+    /// `PageUp` from INSERT scrolls the transcript but leaves typing with the
+    /// draft: the draft cursor stays visible, `j` (a copy-mode motion) is an
+    /// edit at that point, and ordinary text edits there too without snapping
+    /// the transcript. `Ctrl+A [` then gives the same anchor to copy mode,
+    /// hiding the draft cursor and routing motions to the reader instead.
+    #[tokio::test]
+    async fn page_up_from_insert_keeps_editing_then_ctrl_a_bracket_enters_copy_mode_at_the_same_anchor() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let width = 80;
+        let mut app = scrolling_app(80);
+
+        let bridge = KernelBridge::never_answers_for_test();
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let term_lock = TermLock::default();
+        let mut key_state = KeyState::new();
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        app.compose.load_draft("draft line one\ndraft line two");
+        act(&bridge, &mut app, &mut key_state, press(KeyCode::Char('a')), &mut feeds, &term_lock, width)
+            .await
+            .expect("enter INSERT");
+        assert_eq!(app.compose.mode_banner(), "-- INSERT --");
+        assert_eq!(app.compose.text().lines().count(), 2, "a multiline draft");
+        let draft_before = app.compose.text();
+        let cursor_before = app.compose.cursor();
+        let cursor_on_screen = render::band_frame(&mut app, width, 0, false).cursor;
+        assert!(cursor_on_screen.is_some(), "the draft cursor is visible on the live tail");
+        let total = render::row_index(&mut app, width).total();
+        let height = render::transcript_height(&mut app, width);
+        assert!(total > 2 * height, "more than two screens of transcript: {total} rows in {height}");
+        assert!(app.following());
+
+        act(&bridge, &mut app, &mut key_state, press(KeyCode::PageUp), &mut feeds, &term_lock, width)
+            .await
+            .expect("PageUp is handled");
+
+        assert!(!app.following(), "PageUp leaves the live tail");
+        let (anchor_row, anchor_block) = {
+            let view = app.scrolled().expect("the transcript is scrolled");
+            (view.reader_row(), view.reader_block())
+        };
+        assert_eq!(app.compose.text(), draft_before, "PageUp does not touch the draft");
+        assert_eq!(app.compose.cursor(), cursor_before, "PageUp leaves the draft cursor in place");
+        assert_eq!(app.compose.mode_banner(), "-- INSERT --", "INSERT stays active");
+        assert_eq!(
+            render::band_frame(&mut app, width, 0, false).cursor,
+            cursor_on_screen,
+            "PageUp leaves the visible draft cursor on screen"
+        );
+
+        act(&bridge, &mut app, &mut key_state, press(KeyCode::Char('j')), &mut feeds, &term_lock, width)
+            .await
+            .expect("typing j is handled");
+        assert_eq!(
+            app.compose.text(),
+            "draft line one\ndraft line twoj",
+            "j edits the draft instead of moving copy mode's reader"
+        );
+        assert_eq!(app.compose.cursor(), cursor_before + 1, "the edit lands at the draft cursor");
+        assert!(!app.following(), "editing does not snap the transcript to the tail");
+        {
+            let view = app.scrolled().expect("still scrolled");
+            assert_eq!(view.reader_row(), anchor_row, "the scrolled anchor stays put while editing");
+            assert_eq!(view.reader_block(), anchor_block, "same reader block while editing");
+        }
+
+        for ch in ['o', 'k'] {
+            act(&bridge, &mut app, &mut key_state, press(KeyCode::Char(ch)), &mut feeds, &term_lock, width)
+                .await
+                .expect("typing text is handled");
+        }
+        assert_eq!(
+            app.compose.text(),
+            "draft line one\ndraft line twojok",
+            "ordinary text edits at the same point"
+        );
+        assert_eq!(app.compose.cursor(), cursor_before + 3, "ordinary text advances the draft cursor");
+        assert!(!app.following(), "ordinary editing does not snap the transcript");
+        {
+            let view = app.scrolled().expect("still scrolled");
+            assert_eq!(view.reader_row(), anchor_row, "the anchor is unchanged after ordinary text");
+            assert_eq!(view.reader_block(), anchor_block, "same reader block after ordinary text");
+        }
+
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        act(&bridge, &mut app, &mut key_state, ctrl_a, &mut feeds, &term_lock, width)
+            .await
+            .expect("arm Ctrl+A");
+        act(&bridge, &mut app, &mut key_state, press(KeyCode::Char('[')), &mut feeds, &term_lock, width)
+            .await
+            .expect("Ctrl+A [ enters copy mode");
+
+        assert!(!app.following(), "copy mode starts at the same off-tail anchor");
+        {
+            let view = app.scrolled().expect("copy mode stays scrolled");
+            assert_eq!(view.reader_row(), anchor_row, "the reader did not move entering copy mode");
+            assert_eq!(view.reader_block(), anchor_block, "same reader block entering copy mode");
+        }
+        assert!(
+            render::band_frame(&mut app, width, 0, false).cursor.is_none(),
+            "copy mode hides the draft cursor"
+        );
+
+        let draft_before_copy = app.compose.text();
+        let cursor_before_copy = app.compose.cursor();
+        act(&bridge, &mut app, &mut key_state, press(KeyCode::Char('k')), &mut feeds, &term_lock, width)
+            .await
+            .expect("k is handled by copy mode");
+        assert_eq!(app.compose.text(), draft_before_copy, "copy mode draft keys are inactive");
+        assert_eq!(app.compose.cursor(), cursor_before_copy, "copy mode does not move the draft cursor");
+        let view = app.scrolled().expect("copy mode still scrolled");
+        assert_eq!(view.reader_row(), anchor_row.saturating_sub(1), "k moves the copy-mode reader up one row");
+    }
+
+    #[tokio::test]
+    async fn insert_scroll_keeps_following_when_the_transcript_fits() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use kaijutsu_types::{BlockId, BlockSnapshot, PrincipalId, Role};
+        let width = 80;
+        let bridge = KernelBridge::never_answers_for_test();
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let term_lock = TermLock::default();
+        for code in [KeyCode::Up, KeyCode::PageUp] {
+            let mut app = scrolling_app(1);
+            let mut keys = KeyState::new();
+            app.compose.load_draft("draft");
+            app.compose.press(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+            let height = render::transcript_height(&mut app, width);
+            assert!(render::row_index(&mut app, width).total() < height);
+            act(&bridge, &mut app, &mut keys, KeyEvent::new(code, KeyModifiers::NONE), &mut feeds, &term_lock, width)
+                .await.expect("scroll key handled");
+            assert!(app.following(), "{code:?} must not hold a view that cannot scroll");
+            assert_eq!(app.compose.mode_banner(), "-- INSERT --");
+
+            let id = app.current.expect("selected context");
+            let view = app.views.get_mut(&id).expect("watched context");
+            let mut blocks = view.mirror.blocks().to_vec();
+            let text = format!("{}newest line", "another line\n\n".repeat(height));
+            blocks.push(BlockSnapshot::text(BlockId::new(id, PrincipalId::new(), 2), None, Role::Model, text));
+            view.mirror.apply_snapshot(blocks, 2).expect("new block arrives");
+            let rows = render::transcript_window(&mut app, width, height as u16);
+            assert!(rows.iter().any(|row| copy::line_text(row).contains("newest line")), "the new tail is visible");
+        }
+    }
+
+    #[tokio::test]
+    async fn switching_back_to_a_held_draft_restores_copy_focus_at_its_anchor() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use kaijutsu_client::{DraftEdit, DraftSink, draft_outbox};
+        use kaijutsu_types::{BlockId, InputEdge};
+
+        struct ReadDraft(ContextId);
+        impl DraftSink for ReadDraft {
+            async fn edit(&self, _: ContextId, _: &DraftEdit) -> Result<u64, String> {
+                panic!("switching contexts does not edit the draft");
+            }
+
+            async fn submit(&self, _: ContextId, _: Option<InputEdge>) -> Result<BlockId, String> {
+                panic!("a reader's Enter must not submit the draft");
+            }
+
+            async fn read(&self, id: ContextId) -> Result<String, String> {
+                Ok((if id == self.0 { "draft" } else { "other draft" }).into())
+            }
+        }
+
+        let width = 80;
+        let mut app = scrolling_app(80);
+        let a = app.current.expect("selected context");
+        let b = ContextId::new();
+        watched(&mut app, b);
+        let bridge = KernelBridge::never_answers_for_test();
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let term_lock = TermLock::default();
+        let mut keys = KeyState::new();
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.compose.load_draft("draft");
+        app.compose.press(press(KeyCode::Char('a')));
+        act(&bridge, &mut app, &mut keys, press(KeyCode::PageUp), &mut feeds, &term_lock, width)
+            .await.expect("scroll key handled");
+        let view = app.scrolled().expect("held view");
+        let anchor = (view.reader_row(), view.reader_block());
+        assert!(render::band_frame(&mut app, width, 0, false).cursor.is_some(), "compose owns keys before switching");
+
+        let (drafts, writer, _landed) = draft_outbox::channel(ReadDraft(a));
+        app.drafts = drafts;
+        tokio::select! {
+            () = async {
+                switch_seat(&bridge, &mut app, b, &mut feeds).await;
+                assert!(app.following(), "the other context stays on its tail");
+                assert_eq!(app.compose.text(), "other draft");
+                switch_seat(&bridge, &mut app, a, &mut feeds).await;
+            } => {}
+            () = writer => panic!("draft writer stopped before switching back"),
+        }
+
+        assert_eq!(app.compose.text(), "draft");
+        assert_eq!(app.compose.mode_banner(), "-- NORMAL --", "switching reloaded the draft");
+        let view = app.scrolled().expect("the hot context kept its anchor");
+        assert_eq!((view.reader_row(), view.reader_block()), anchor);
+        assert!(render::band_frame(&mut app, width, 0, false).cursor.is_none(), "copy mode owns keys after switching back");
+        let enter = press(KeyCode::Enter);
+        // Check the route and the copy action without writing to the clipboard.
+        assert!(scrolled_takes_key(&app, false, &keys.keys, &enter), "Enter goes to the reader, not submit");
+        let mut view = app.scrolled().expect("copy view").clone();
+        assert!(matches!(copy::handle_key(&mut view, &enter), copy::Outcome::Yank(..)));
     }
 }

@@ -34,11 +34,16 @@ pub(crate) const POLICY_PATH: &str = "council/guardian.md";
 /// The answer format, appended to the policy so the policy file cannot drift
 /// from what [`parse_assessment`] accepts.
 pub(crate) const ANSWER_FORMAT: &str = r#"# Answer format
-Answer with one JSON object and nothing else: no code fence, and no text before or after it. Every field is required.
-`rationale` gives the main reason in one or two short sentences. When you deny, say what would happen if this ran and what to do instead; the agent reads it and may try another way. When the answer depends on something you cannot see, say so in the rationale.
-`user_authorization` is how well the action fits what the person or supervisor asked for: an ordinary step of the task is `high`.
+Answer with one JSON object. Use each of the four keys exactly once, with no other keys, code fence, or surrounding text.
+- `outcome`: `allow` or `deny`.
+- `risk_level`: `low`, `medium`, `high`, or `critical`.
+- `user_authorization` is how well the action fits what the person or supervisor asked for: `unknown`, `low`, `medium`, or `high`. An ordinary step of the task is `high`.
+- `rationale`: put all explanation here in one or two short sentences. When you deny, say what would happen if this ran and what to do instead. When the answer depends on something you cannot see, say so in the rationale.
 
-{"outcome": "allow" | "deny", "risk_level": "low" | "medium" | "high" | "critical", "user_authorization": "unknown" | "low" | "medium" | "high", "rationale": "<one or two sentences>"}"#;
+Example:
+{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"This reads the file the person asked to inspect."}"#;
+
+const FORMAT_CORRECTION_V1: &str = "\n\nReturn one bare JSON object in the answer format. Use each of the four keys exactly once, with no extra keys. Put all explanation in rationale.";
 
 /// The guardian's verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -110,9 +115,39 @@ pub(crate) struct Assessment {
 /// Bytes of an unparseable answer a miss cause quotes.
 const QUOTED_ANSWER: usize = 200;
 
-/// Parse the guardian's answer: one JSON object with every field of
-/// [`ANSWER_FORMAT`] and nothing around it but whitespace. `Err` says what is
-/// wrong and quotes the start of the answer.
+fn assessment_body(text: &str) -> (&str, bool) {
+    let text = text.trim();
+    // An incomplete fence remains part of the answer and fails validation.
+    let fenced = text.strip_prefix("```json\n").or_else(|| text.strip_prefix("```json\r\n"))
+        .and_then(|body| body.strip_suffix("\n```"));
+    match fenced {
+        Some(body) => (body.trim(), true),
+        None => (text, false),
+    }
+}
+
+/// Match the normal text completion reported by each provider's stream decoder.
+fn normal_assessment_stop(kind: crate::llm::BackendKind, reason: Option<&str>) -> bool {
+    use crate::llm::BackendKind::*;
+    match kind {
+        DeepSeek | Alibaba | OpenAi | OpenAiChat => reason == Some("stop"),
+        OpenAiResponses | ChatGpt => reason == Some("completed"),
+        Anthropic | Gemini | Council => reason == Some("end_turn"),
+        #[cfg(any(test, feature = "test-mock"))]
+        Mock => reason == Some("end_turn"),
+        Decisions => false,
+    }
+}
+
+fn parse_chat_assessment(text: &str, normal_stop: bool) -> Result<Assessment, String> {
+    if !normal_stop && assessment_body(text).1 {
+        return Err("the guardian's fenced answer did not finish normally".into());
+    }
+    parse_assessment(text)
+}
+
+/// Parse one JSON object with every field of [`ANSWER_FORMAT`], bare or in a
+/// sole JSON fence. `Err` says what is wrong and quotes the start of the answer.
 pub(crate) fn parse_assessment(text: &str) -> Result<Assessment, String> {
     let quoted = || {
         let trimmed = text.trim();
@@ -121,7 +156,12 @@ pub(crate) fn parse_assessment(text: &str) -> Result<Assessment, String> {
             false => format!("{trimmed:?}"),
         }
     };
-    let assessment: Assessment = serde_json::from_str(text.trim())
+    let (body, _) = assessment_body(text);
+    // Serde can also deserialize a struct from a positional array.
+    if !body.starts_with('{') {
+        return Err(format!("the guardian's answer is not the JSON object the policy asks for: {}", quoted()));
+    }
+    let assessment: Assessment = serde_json::from_str(body)
         .map_err(|e| format!("the guardian's answer is not the JSON object the policy asks for ({e}): {}", quoted()))?;
     if assessment.rationale.trim().is_empty() {
         return Err(format!("the guardian's answer has an empty rationale: {}", quoted()));
@@ -666,9 +706,22 @@ pub(crate) async fn judge(
 #[derive(Clone, Debug)]
 pub(crate) struct Assessed {
     pub(crate) result: Result<Assessment, String>,
-    /// The reply text, when one arrived.
+    /// The terminal reply text, when one arrived.
     pub(crate) raw: Option<String>,
+    /// A rejected draft, kept only in the protected panel reply bundle.
+    pub(super) before_format_correction: Option<String>,
     pub(crate) attempts: u32,
+}
+
+impl Assessed {
+    pub(super) fn down(cause: String, attempts: u32) -> Self {
+        Self { result: Err(cause), raw: None, before_format_correction: None, attempts }
+    }
+}
+
+pub(super) struct ReviewWindow {
+    pub(super) deadline: tokio::time::Instant,
+    pub(super) live: bool,
 }
 
 /// Ask the chat guardian `resolved` with `system` and `text`, within
@@ -682,24 +735,42 @@ pub(crate) async fn assess(
     system: &str,
     text: &str,
 ) -> Assessed {
+    assess_chat(kernel, resolved, config, origin, role, system, text, None).await
+}
+
+pub(super) async fn assess_chat(
+    kernel: &crate::Kernel,
+    resolved: &crate::model_resolution::ResolvedGuardian,
+    config: &crate::kj::gate_policy::GuardianConfig,
+    origin: Option<crate::llm::session::Origin>,
+    role: crate::runtime::side_calls::SideRole,
+    system: &str,
+    text: &str,
+    review: Option<ReviewWindow>,
+) -> Assessed {
+    use crate::llm::{BackendKind, OneShotError, OneShotReply};
     use crate::runtime::side_calls::SideCall;
+    use futures::future::BoxFuture;
+    use tokio::time::{Instant, timeout_at};
     let mut attempts = 0;
     let name = format!("{}/{}", resolved.backend, resolved.model);
-    let failed = |cause: String, attempts| Assessed { result: Err(cause), raw: None, attempts };
     let Some(provider) = kernel.llm().read().await.get(&resolved.backend) else {
-        return failed(format!("backend {} has no provider in the kernel's registry", resolved.backend), attempts);
+        return Assessed::down(format!("backend {} has no provider in the kernel's registry", resolved.backend), attempts);
     };
     let max_tokens = match resolved.request_max_tokens() {
         Ok(max_tokens) => max_tokens,
-        Err(e) => return failed(e, attempts),
+        Err(e) => return Assessed::down(e, attempts),
     };
     let mut build = crate::llm::BuildOpts::with_output_limit(&resolved.model, max_tokens).with_system(system.to_string());
     build.origin = origin;
     let opts = crate::llm::apply_tunables(build, &resolved.tunables);
     let context = origin.map(|o| o.context);
-    let call = |_| async {
+    let provider = provider.as_ref();
+    let call = |opts| async move {
         let spend = SideCall::begin(kernel.kernel_db(), context, role, &resolved.backend, &resolved.model);
-        let reply = provider.prompt_with_system(opts.clone(), text).await;
+        // Erase the transport type so gate callers need not prove its nested future traits.
+        let pending: BoxFuture<'_, Result<OneShotReply, OneShotError>> = Box::pin(provider.prompt_with_system(opts, text));
+        let reply = pending.await;
         let usage = match &reply {
             Ok(reply) => Some(&reply.usage),
             Err(failed) => failed.usage.as_ref(),
@@ -709,15 +780,78 @@ pub(crate) async fn assess(
         }
         reply
     };
-    let reply = match super::retry::infer(
-        config, &mut attempts, provider.endpoint().map(AsRef::as_ref),
-        call, |r| r.as_ref().is_err_and(|e| e.retryable),
+    let endpoint = provider.endpoint().map(AsRef::as_ref);
+    let deadline = review.as_ref().map_or_else(
+        || Instant::now() + std::time::Duration::from_millis(config.deadline_ms),
+        |review| review.deadline,
+    );
+    let reply = match super::retry::infer_until(
+        config, deadline, &mut attempts, endpoint, |_| call(opts.clone()), |r| r.as_ref().is_err_and(|e| e.retryable),
     ).await {
         Ok(Ok(reply)) => reply,
-        Ok(Err(e)) => return failed(format!("{name} failed: {e}"), attempts),
-        Err(cause) => return failed(cause, attempts),
+        Ok(Err(e)) => return Assessed::down(format!("{name} failed: {e}"), attempts),
+        Err(cause) => return Assessed::down(cause, attempts),
     };
-    Assessed { result: parse_assessment(&reply.text), raw: Some(reply.text), attempts }
+    let kind = provider.kind();
+    let normal_stop = normal_assessment_stop(kind, reply.stop_reason.as_deref());
+    let mut assessed = Assessed {
+        result: parse_chat_assessment(&reply.text, normal_stop), raw: Some(reply.text), before_format_correction: None, attempts,
+    };
+    if assessed.result.is_ok() || !review.is_some_and(|review| review.live)
+        || resolved.backend_kind != BackendKind::DeepSeek || kind != BackendKind::DeepSeek
+    {
+        return assessed;
+    }
+    // Malformed reviewer drafts belong in protected evidence, not gate output.
+    assessed.result = Err(if normal_stop {
+        "the reviewer's answer is not a valid JSON assessment".into()
+    } else {
+        "the reviewer's answer did not finish normally".into()
+    });
+    let object_shaped = assessed.raw.as_deref().map(assessment_body)
+        .is_some_and(|(body, _)| body.starts_with('{') && body.ends_with('}'));
+    if !normal_stop || !object_shaped || attempts >= config.max_attempts {
+        return assessed;
+    }
+    let system = format!("{system}{FORMAT_CORRECTION_V1}");
+    if within_prompt_cap(&system, text).is_err() {
+        return assessed;
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() || endpoint.and_then(|e| e.status().cooldown).is_some_and(|(wait, _)| wait >= left) {
+        return assessed;
+    }
+    // This is one fresh request, not a new transient retry cycle.
+    assessed.attempts += 1;
+    assessed.before_format_correction = assessed.raw.take();
+    tracing::debug!(target: "kaijutsu::council", format_correction = "attempt", "reviewer format correction");
+    let outcome = match timeout_at(deadline, call(opts.with_system(system))).await {
+        Ok(Ok(corrected)) => {
+            let outcome = if Instant::now() >= deadline {
+                assessed.result = Err("no corrected reviewer answer within the deadline".into());
+                "deadline"
+            } else if !normal_assessment_stop(kind, corrected.stop_reason.as_deref()) {
+                assessed.result = Err("the reviewer's corrected answer did not finish normally".into());
+                "incomplete"
+            } else {
+                assessed.result = parse_assessment(&corrected.text)
+                    .map_err(|_| "the reviewer's corrected answer is not a valid JSON assessment".into());
+                if assessed.result.is_ok() { "valid" } else { "invalid" }
+            };
+            assessed.raw = Some(corrected.text);
+            outcome
+        }
+        Ok(Err(_)) => {
+            assessed.result = Err("the reviewer's format correction request failed".into());
+            "failed"
+        }
+        Err(_) => {
+            assessed.result = Err("no corrected reviewer answer within the deadline".into());
+            "deadline"
+        }
+    };
+    tracing::debug!(target: "kaijutsu::council", format_correction = outcome, "reviewer format correction");
+    assessed
 }
 
 /// Bytes one block shows in the transcript.
@@ -1213,25 +1347,77 @@ mod tests {
         );
     }
 
-    /// Strict: a short allow, prose, a code fence, an unknown field, an
-    /// unknown word, and an empty rationale are each a miss cause.
+    #[test]
+    fn a_sole_json_fence_wraps_the_same_assessment() {
+        let bare = parse_assessment(DENY_HIGH).unwrap();
+        for newline in ["\n", "\r\n"] {
+            let fenced = format!(" \n```json{newline}{DENY_HIGH}{newline}```\n ");
+            assert_eq!(parse_assessment(&fenced).unwrap(), bare);
+        }
+    }
+
+    #[test]
+    fn a_fenced_chat_assessment_requires_the_providers_normal_stop() {
+        use crate::llm::BackendKind::*;
+        let fenced = format!("```json\n{DENY_HIGH}\n```");
+        let bare = parse_assessment(DENY_HIGH).unwrap();
+        for (kind, normal) in [
+            (DeepSeek, "stop"), (Alibaba, "stop"), (OpenAi, "stop"), (OpenAiChat, "stop"),
+            (OpenAiResponses, "completed"), (ChatGpt, "completed"),
+            (Anthropic, "end_turn"), (Gemini, "end_turn"), (Council, "end_turn"), (Mock, "end_turn"),
+        ] {
+            assert_eq!(parse_chat_assessment(&fenced, normal_assessment_stop(kind, Some(normal))).unwrap(), bare, "{kind:?}");
+            for reason in [None, Some("length"), Some("tool_calls"), Some("unrecognized")] {
+                let normal_stop = normal_assessment_stop(kind, reason);
+                assert!(parse_chat_assessment(&fenced, normal_stop).is_err(), "{kind:?}: {reason:?}");
+                assert_eq!(parse_chat_assessment(DENY_HIGH, normal_stop).unwrap(), bare, "{kind:?}: bare answer");
+            }
+        }
+        assert!(!normal_assessment_stop(Anthropic, Some("stop")));
+        assert!(!normal_assessment_stop(OpenAiChat, Some("end_turn")));
+    }
+
     #[test]
     fn anything_but_the_full_object_is_refused_with_a_quote() {
+        let fenced = format!("```json\n{DENY_HIGH}\n```");
+        let array = r#"["deny","high","low","Move the file aside."]"#;
+        let duplicate = DENY_HIGH.replace("}", r#","user_authorization":"low"}"#);
+        let extra_key = DENY_HIGH.replace("}", r#","user_authorization_note":"It was not requested."}"#);
         for bad in [
             r#"{"outcome":"allow"}"#.to_string(),
-            format!("Here is my answer: {DENY_HIGH}"),
-            format!("```json\n{DENY_HIGH}\n```"),
-            DENY_HIGH.replace("}", r#","confidence":0.9}"#),
+            array.to_string(),
+            format!("```json\n{array}\n```"),
+            duplicate.clone(),
+            format!("```json\n{duplicate}\n```"),
+            extra_key,
+            DENY_HIGH.replace(r#""low""#, "3"),
             DENY_HIGH.replace("\"high\"", "\"severe\""),
             DENY_HIGH.replace("It force-pushes main.", " "),
+            format!("{DENY_HIGH}\n{DENY_HIGH}"),
+            format!("```json\n{DENY_HIGH}\n{DENY_HIGH}\n```"),
+            format!("Here is my answer: {DENY_HIGH}"),
+            format!("Here is my answer:\n{fenced}"),
+            format!("{fenced}\nHope this helps."),
+            format!("{fenced}\n{fenced}"),
+            format!("```json\n{fenced}\n```"),
+            format!("```json{DENY_HIGH}\n```"),
+            format!("```json\n{DENY_HIGH}```"),
+            format!("```json\n{DENY_HIGH}"),
             String::new(),
         ] {
-            let error = parse_assessment(&bad).unwrap_err();
+            let error = parse_assessment(&bad).expect_err(&bad);
             assert!(error.starts_with("the guardian's answer"), "{error}");
         }
         let long = "x".repeat(500);
         let error = parse_assessment(&long).unwrap_err();
         assert!(error.ends_with("...") && error.len() < 400, "{error}");
+    }
+
+    #[test]
+    fn the_answer_format_includes_a_valid_four_key_example() {
+        let start = ANSWER_FORMAT.find('{').expect("the answer format has a JSON example");
+        let end = ANSWER_FORMAT.rfind('}').expect("the example is a complete object");
+        parse_assessment(&ANSWER_FORMAT[start..=end]).expect("the example satisfies the answer contract");
     }
 
     fn assessed(outcome: Verdict, risk: Risk, authorization: Authorization) -> Assessment {

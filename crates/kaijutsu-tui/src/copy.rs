@@ -1,9 +1,8 @@
-//! Scrolled transcript copy mode. Leaving the live tail enters it; reaching
-//! the tail again leaves it.
+//! Anchored transcript scrolling, with either compose or copy-mode focus.
 //!
 //! No frozen snapshot: [`Anchor`] tracks a block and line relative to content
 //! rows so streaming growth above or below preserves the reader's position.
-//! Unclaimed keys snap back to the tail and replay there ([`Outcome::Snap`]).
+//! In copy mode, unclaimed keys snap back to the tail and replay there ([`Outcome::Snap`]).
 //! Pure over row counts and plain text; [`RowIndex`] maps rows to anchors.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -177,9 +176,17 @@ struct SearchState {
     direction: SearchDirection,
 }
 
+/// Which surface owns ordinary keys while the transcript is anchored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Focus {
+    Compose,
+    Copy,
+}
+
 /// Where the reader is while the transcript is off the live tail.
 #[derive(Debug, Clone)]
 pub struct Scrolled {
+    pub(crate) focus: Focus,
     /// The top row, anchored by block and line. `None` until the first frame
     /// resolves one.
     top: Option<Anchor>,
@@ -216,6 +223,7 @@ impl Scrolled {
     /// before the first scrolled frame is the right size.
     pub fn entering(body_h: usize) -> Self {
         Self {
+            focus: Focus::Copy,
             top: None,
             top_row: usize::MAX,
             pending: Pending::default(),
@@ -368,8 +376,7 @@ impl Scrolled {
     /// Layer the reader's line, the marked range and the search matches over
     /// a window of transcript rows beginning at absolute row `start`.
     ///
-    /// The terminal's cursor is hidden while scrolled, so the reader's line
-    /// is painted rather than pointed at.
+    /// Copy mode hides the terminal cursor, so the reader's line is painted.
     pub fn decorate(&self, start: usize, lines: &mut [Line<'static>], palette: &Palette) {
         let reader = self.reader_row();
         let (mark_start, mark_end) = self.range();

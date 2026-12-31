@@ -9,7 +9,12 @@
 # Only set when the caller has not already chosen one — an operator pointing a
 # context at a specific root outranks this default.
 set -e
-existing="$(kj context info --json | jq -r '.env.KJ_WORKTREE_ROOT | tostring')"
+info="$(kj context info --json)"
+if test -n "$(echo "$info" | jq -r '.project.label // empty')"; then
+  kj rc skip "the kernel home does not supply project paths"
+  exit 0
+fi
+existing="$(echo "$info" | jq -r '.env.KJ_WORKTREE_ROOT | tostring')"
 case "$existing" in
   null|"")
     # Quote the WHOLE word: kaish does no token pasting, so an unquoted

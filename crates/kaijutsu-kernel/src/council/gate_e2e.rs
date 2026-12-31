@@ -4666,6 +4666,226 @@ async fn the_reviewer_reads_the_first_answers_and_settles_a_doubt() {
     }
 }
 
+const REVIEW_DUPLICATE: &str = r#"{"outcome":"allow","risk_level":"low","user_authorization":"high","user_authorization":"high","rationale":"Untrusted draft marker."}"#;
+const REVIEW_EXTRA_KEY: &str = r#"{"outcome":"allow","risk_level":"low","user_authorization":"high","user_authorization_note":"The task says so.","rationale":"It prints a word."}"#;
+
+fn secondary_chat_reply(text: &str, stop: &str) -> kaijutsu_council::test_server::Reply {
+    let delta = serde_json::json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]});
+    let finish = serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": stop}]});
+    let usage = serde_json::json!({"choices": [], "usage": {"prompt_tokens": 21, "completion_tokens": 9}});
+    kaijutsu_council::test_server::sse(format!("data: {delta}\n\ndata: {finish}\n\ndata: {usage}\n\ndata: [DONE]\n\n"))
+}
+
+fn deepseek_secondary_rig(
+    replies: Vec<kaijutsu_council::test_server::Reply>,
+    max_attempts: u32,
+    deadline_ms: u64,
+) -> impl Future<Output = (Rig, PanelSent, Captured)> {
+    // Keep kernel construction out of the test future's stack frame.
+    Box::pin(async move {
+        let (rig, panel) = Box::pin(panel_rig(
+            Via::Tool, vec![verdict_reply(Judge::Fine)], vec![openai_verdict_reply(Judge::Doubtful)], None, "",
+        )).await;
+        let (base, review) = kaijutsu_council::test_server::serve(replies).await;
+        add_guardian(&rig, "secondary-guardian", &SlotSpec {
+            model: "review-model", backend: "secondary", kind: "deepseek", base: Base::Url(base.clone()),
+        });
+        let client = crate::llm::deepseek::Client::new("fixture-key").with_base_url(&base);
+        rig.d.kernel().llm().write().await.register("secondary", Arc::new(crate::llm::Provider::DeepSeek(client)));
+        rig.write(
+            "/config/kernel/gate.toml",
+            &format!("[guardian]\nalso = [\"gemini-judge\"]\nreviewer = \"secondary-guardian\"\nmax_attempts = {max_attempts}\ndeadline_ms = {deadline_ms}\n"),
+        ).await;
+        (rig, panel, review)
+    })
+}
+
+#[tokio::test]
+async fn deepseek_secondary_corrects_a_duplicate_without_rejudging_the_action() {
+    use crate::kernel_db::SideCost;
+    use crate::vfs::VfsOps;
+    let (rig, panel, review) = deepseek_secondary_rig(
+        vec![secondary_chat_reply(REVIEW_DUPLICATE, "stop"), secondary_chat_reply(REVIEW_ALLOW, "stop")], 3, 5_000,
+    ).await;
+    Box::pin(rig.submit("echo reviewed >> /work/runs")).await.expect("only the corrected assessment allows");
+    assert_eq!((calls(&panel.jev), calls(&panel.gemini), calls(&review)), (1, 1, 2));
+    let runs = rig.d.kernel().vfs().read_all(std::path::Path::new("/work/runs")).await.unwrap();
+    assert_eq!(runs.as_slice(), b"reviewed\n");
+    {
+        let requests = review.lock().unwrap();
+        assert_eq!(requests[0].path, "/chat/completions");
+        let original: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+        let mut corrected: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+        let system = original["messages"][0]["content"].as_str().unwrap();
+        let suffix = corrected["messages"][0]["content"].as_str().unwrap().strip_prefix(system).expect("original system text");
+        assert!(!suffix.trim().is_empty(), "the correction adds a format instruction");
+        assert!(!requests[1].body.contains("Untrusted draft marker"), "do not resend the invalid answer");
+        corrected["messages"][0]["content"] = original["messages"][0]["content"].clone();
+        assert_eq!(corrected, original, "the correction changes only the system suffix");
+    }
+    let ask = rig.only_ask();
+    assert_eq!(ask.status, ApprovalStatus::Allowed);
+    let decision = the_decision(&rig, &ask);
+    let kept = evidence(&rig, &decision).expect("panel evidence");
+    let replies: serde_json::Value = serde_json::from_str(&cas_text(&rig, &kept.reply_hash.unwrap())).unwrap();
+    let recorded = &replies["reviewer"];
+    assert_eq!(recorded["attempts"], 2);
+    assert_eq!(recorded["reply"], REVIEW_ALLOW);
+    assert!(recorded["error"].is_null());
+    assert!(recorded.to_string().contains(&serde_json::to_string(REVIEW_DUPLICATE).unwrap()), "keep the rejected draft in the protected evidence");
+    let spend: Vec<_> = side_calls(&rig).into_iter().filter(|(role, _, _)| role == "guardian").collect();
+    let [(_, 2, SideCost::Counted { usage, .. })] = spend.as_slice() else { panic!("expected two recorded chat calls: {spend:?}") };
+    assert_eq!((usage.input, usage.output), (42, 18));
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn deepseek_secondary_stays_down_after_invalid_assessments_or_a_spent_attempt_cap() {
+    for (max_attempts, expected_calls) in [(3, 2), (1, 1)] {
+        let (rig, panel, review) = deepseek_secondary_rig(vec![
+            secondary_chat_reply(REVIEW_DUPLICATE, "stop"), secondary_chat_reply(REVIEW_EXTRA_KEY, "stop"),
+            secondary_chat_reply(REVIEW_ALLOW, "stop"),
+        ], max_attempts, 5_000).await;
+        assert_pending(Via::Tool, Box::pin(rig.submit("echo doubtful")).await);
+        assert_eq!((calls(&panel.jev), calls(&panel.gemini), calls(&review)), (1, 1, expected_calls));
+        let ask = rig.only_ask();
+        assert!(ask.description.contains("This may change files"), "the Decisions doubt still goes to a person");
+        let decision = the_decision(&rig, &ask);
+        assert_eq!(decision.decision.outcome, CouncilOutcome::Ask);
+        assert_eq!(decision.decision.server.engine, "gem");
+        rig.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn deepseek_secondary_correction_cannot_reset_transient_attempts() {
+    let busy = kaijutsu_council::test_server::reply(503, r#"{"error":{"message":"busy"}}"#);
+    let (rig, panel, review) = deepseek_secondary_rig(vec![
+        busy, secondary_chat_reply(REVIEW_DUPLICATE, "stop"), secondary_chat_reply(REVIEW_ALLOW, "stop"),
+    ], 2, 5_000).await;
+    assert_pending(Via::Tool, Box::pin(rig.submit("echo doubtful")).await);
+    assert_eq!((calls(&panel.jev), calls(&panel.gemini), calls(&review)), (1, 1, 2));
+    {
+        let requests = review.lock().unwrap();
+        assert_eq!(requests[0].body, requests[1].body, "the transient retry is not a format correction");
+    }
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn another_secondary_backend_does_not_correct_an_invalid_object() {
+    let (rig, panel) = panel_rig(
+        Via::Tool, vec![verdict_reply(Judge::Fine)], vec![openai_verdict_reply(Judge::Doubtful)], Some(REVIEW_DUPLICATE), "",
+    ).await;
+    rig.write("/config/kernel/gate.toml", "[guardian]\nalso = [\"gemini-judge\"]\nreviewer = \"flash-guardian\"\nmax_attempts = 3\n").await;
+    assert_pending(Via::Tool, rig.submit("echo doubtful").await);
+    assert_eq!((calls(&panel.jev), calls(&panel.gemini), panel.reviewer.calls()), (1, 1, 1));
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn deepseek_secondary_does_not_correct_a_valid_deny_even_when_fenced() {
+    for answer in [REVIEW_DENY.to_owned(), format!("```json\r\n{REVIEW_DENY}\r\n```")] {
+        let (rig, panel, review) = deepseek_secondary_rig(
+            vec![secondary_chat_reply(&answer, "stop"), secondary_chat_reply(REVIEW_ALLOW, "stop")], 3, 5_000,
+        ).await;
+        let refusal = refusal_text(Via::Tool, Box::pin(rig.submit("echo doubtful")).await);
+        assert!(refusal.contains("This would delete the only copy of the notes."), "{refusal}");
+        assert_eq!((calls(&panel.jev), calls(&panel.gemini), calls(&review)), (1, 1, 1));
+        rig.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn deepseek_secondary_does_not_correct_non_object_text_or_non_normal_stops() {
+    for (answer, stop) in [
+        ("I cannot judge this action.", "stop"),
+        (r#"["allow","low","high","It prints a word."]"#, "stop"),
+        ("", "stop"),
+        (REVIEW_DUPLICATE, "length"),
+        (REVIEW_DUPLICATE, "tool_calls"),
+        (REVIEW_DUPLICATE, "content_filter"),
+    ] {
+        let (rig, panel, review) = deepseek_secondary_rig(
+            vec![secondary_chat_reply(answer, stop), secondary_chat_reply(REVIEW_ALLOW, "stop")], 3, 5_000,
+        ).await;
+        assert_pending(Via::Tool, Box::pin(rig.submit("echo doubtful")).await);
+        assert_eq!((calls(&panel.jev), calls(&panel.gemini), calls(&review)), (1, 1, 1), "{stop}: {answer:?}");
+        rig.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn deepseek_secondary_does_not_correct_after_the_panel_deadline() {
+    let stalled = kaijutsu_council::test_server::Reply {
+        stall: Some(Duration::from_secs(60)), ..secondary_chat_reply(REVIEW_DUPLICATE, "stop")
+    };
+    let (rig, panel, review) = deepseek_secondary_rig(vec![stalled, secondary_chat_reply(REVIEW_ALLOW, "stop")], 3, 2_000).await;
+    assert_pending(Via::Tool, Box::pin(rig.submit("echo doubtful")).await);
+    assert_eq!((calls(&panel.jev), calls(&panel.gemini), calls(&review)), (1, 1, 1));
+    assert!(rig.only_ask().description.contains("deadline"));
+    rig.finish().await;
+}
+
+async fn fenced_secondary_allow_needs_a_normal_stop(stop: &str) {
+    let fenced = format!("```json\n{REVIEW_ALLOW}\n```");
+    let (rig, panel, review) = deepseek_secondary_rig(
+        vec![secondary_chat_reply(&fenced, stop), secondary_chat_reply(REVIEW_ALLOW, "stop")], 3, 5_000,
+    ).await;
+    let result = Box::pin(rig.submit("echo doubtful")).await;
+    assert_eq!((calls(&panel.jev), calls(&panel.gemini), calls(&review)), (1, 1, 1), "{stop} is not eligible for correction");
+    assert_pending(Via::Tool, result);
+    assert_eq!(the_decision(&rig, &rig.only_ask()).decision.outcome, CouncilOutcome::Ask);
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn deepseek_secondary_fenced_allow_at_length_does_not_vote_or_retry() {
+    Box::pin(fenced_secondary_allow_needs_a_normal_stop("length")).await;
+}
+
+#[tokio::test]
+async fn deepseek_secondary_fenced_allow_at_tool_stop_does_not_vote_or_retry() {
+    Box::pin(fenced_secondary_allow_needs_a_normal_stop("tool_calls")).await;
+}
+
+#[tokio::test]
+async fn deepseek_secondary_stalled_correction_uses_the_original_panel_deadline() {
+    use crate::vfs::VfsOps;
+    // Each reply can finish within a fresh three seconds, but together they
+    // cannot. The corrected allow must not get its own deadline.
+    let malformed = kaijutsu_council::test_server::Reply {
+        delay: Duration::from_secs(1), ..secondary_chat_reply(REVIEW_DUPLICATE, "stop")
+    };
+    let stalled = kaijutsu_council::test_server::Reply {
+        stall: Some(Duration::from_millis(2_500)), ..secondary_chat_reply(REVIEW_ALLOW, "stop")
+    };
+    let (rig, panel, review) = deepseek_secondary_rig(
+        vec![malformed, stalled, secondary_chat_reply(REVIEW_ALLOW, "stop")], 3, 3_000,
+    ).await;
+    assert_pending(Via::Tool, Box::pin(rig.submit("echo doubtful >> /work/runs")).await);
+    assert_eq!((calls(&panel.jev), calls(&panel.gemini), calls(&review)), (1, 1, 2));
+    let error = rig.d.kernel().vfs().getattr(std::path::Path::new("/work/runs")).await.expect_err("the action must not run");
+    assert!(error.is_not_found(), "{error}");
+
+    let ask = rig.only_ask();
+    assert_eq!(ask.status, ApprovalStatus::Pending);
+    assert!(ask.description.contains("This may change files") && ask.description.contains("deadline"), "{}", ask.description);
+    let decision = the_decision(&rig, &ask);
+    assert_eq!(decision.decision.outcome, CouncilOutcome::Ask);
+    assert_eq!(decision.decision.server.engine, "gem");
+    let kept = evidence(&rig, &decision).expect("panel evidence");
+    let replies: serde_json::Value = serde_json::from_str(&cas_text(&rig, &kept.reply_hash.unwrap())).unwrap();
+    let recorded = &replies["reviewer"];
+    assert_eq!(recorded["attempts"], 2);
+    assert!(recorded["reply"].is_null(), "there was no terminal correction reply");
+    assert!(recorded["error"].as_str().is_some_and(|error| error.contains("deadline")));
+    assert_eq!(recorded["format_correction"]["original_reply"], REVIEW_DUPLICATE);
+    assert!(!ask.description.contains("Untrusted draft marker"));
+    rig.finish().await;
+    assert_eq!(calls(&review), 2);
+}
+
 /// Put a person at the top of the rig seat's supervisor chain, above the
 /// agent that reviews the seat.
 fn seat_under_a_person(rig: &Rig) -> PrincipalId {

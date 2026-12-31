@@ -81,6 +81,14 @@ Crates live under `crates/`; names below omit `kaijutsu-` except
 
 ## Verify and operate
 
+**Keep `main` deployable.** Each change that lands must build and be safe to
+ship without a follow-up fix. Finished means the relevant tests passed,
+another model family reviewed the code, and we followed up on the findings.
+Before pushing, run a broader slice of the suite covering the affected crates
+and their callers. Deploy often; a merge is not permission to deploy.
+For the deployer guide, run `kj skill read deployer` in the MCP shell or
+open the MCP resource `kj://skills/deployer/SKILL.md`.
+
 For behavior changes, see the test fail for the intended reason first. Verify
 through the actual caller. Exercise construction, identity, settlement and
 lifecycle through a running test kernel and client; test broker paths directly

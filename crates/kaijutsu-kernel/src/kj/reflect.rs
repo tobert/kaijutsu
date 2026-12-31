@@ -210,6 +210,13 @@ pub fn synthesize_clause(leaf: &ReflectedLeaf) -> String {
             clause.push_str(&arg.placeholder);
         }
     }
+    // Clap reflection omits conditional requirements. Choose the project-use
+    // form rather than the alternative placement form for these fixtures.
+    match leaf.path.as_str() {
+        "workspace grant" => clause.push_str(" --use 'worker' --access 'member'"),
+        "workspace revoke" => clause.push_str(" --use 'worker'"),
+        _ => {}
+    }
     if matches!(super::effect::classify(&clause_argv(&clause)), Ok(super::effect::Effect::Destroy)) {
         clause.push_str(" --confirm");
     }

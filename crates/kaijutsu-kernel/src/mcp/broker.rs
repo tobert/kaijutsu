@@ -1682,6 +1682,28 @@ impl Broker {
         }
     }
 
+    /// Project discovery describes the performer's tools, not the requester
+    /// who happens to list them. Keep the kernel command route available when
+    /// the grant or the export goes away. Calls recheck both at enqueue.
+    async fn project_tools(&self, context: ContextId) -> McpResult<Option<u8>> {
+        let Some(dispatcher) = self.kj_dispatcher().await else {
+            let Some(db) = self.db.read().await.clone() else { return Ok(None) };
+            return db.lock().has_project(context).map(|placed| placed.then_some(0))
+                .map_err(|e| McpError::BindingUnavailable { context, reason: e.to_string() });
+        };
+        let access = dispatcher.kernel_db().lock().project_orientation(context);
+        let project = match access {
+            Ok(None) => return Ok(None),
+            Ok(Some(project)) => project,
+            Err(_) => return Ok(Some(0)),
+        };
+        let Some(pin) = project.pinned_export else { return Ok(Some(0)) };
+        if pin.online(dispatcher.kernel().execution()).is_none() {
+            return Ok(Some(0));
+        }
+        Ok(Some(project.operations))
+    }
+
     /// Compute visible tools for `context_id` sorted by visible name, persisting any new sticky names.
     pub async fn list_visible_tools(
         &self,
@@ -1704,7 +1726,8 @@ impl Broker {
 
         let mut all: Vec<KernelTool> = Vec::new();
         let execution_binding = self.execution_binding(context_id).await?;
-        let bound = execution_binding.is_some();
+        let project = self.project_tools(context_id).await?;
+        let bound = execution_binding.is_some() || project.is_some();
         let bound_profile = if let (Some(binding), Some(dispatcher)) =
             (&execution_binding, self.kj_dispatcher().await)
         {
@@ -1725,13 +1748,22 @@ impl Broker {
             if bound && instance == "builtin.file" {
                 let is_exec = bound_profile == Some(kaijutsu_types::kaishd::Profile::Exec);
                 tools.retain(|t| {
-                    t.name == "read" || (is_exec && matches!(t.name.as_str(), "edit" | "write"))
+                    let operations = project.unwrap_or(7);
+                    (t.name == "read" && operations & 1 == 1)
+                        || (is_exec && operations & 3 == 3 && matches!(t.name.as_str(), "edit" | "write"))
                 });
             }
             if bound && matches!(instance, "builtin.shell" | "builtin.shell_readonly") {
                 let is_ro_provider = bound_profile != Some(kaijutsu_types::kaishd::Profile::Exec)
                     || instance == "builtin.shell_readonly";
-                let desc = if is_ro_provider {
+                let kernel_only = project.is_some_and(|operations| {
+                    operations & 1 == 0 || (!is_ro_provider && (operations != 7 || !binding.allows(&Capability::Exec)))
+                });
+                let desc = if kernel_only {
+                    "Run standalone `kj` commands in the kernel only. This tool cannot run workspace programs \
+                     or use a local shell. Redirects, heredocs and `--out` are refused. Check `kj context info .` \
+                     for the project's access and provider status."
+                } else if is_ro_provider {
                     "Run a kaish program on the bound read-only remote workspace (kaibo-style: \
                      in-process kaish builtins such as pwd, cat, grep, find, glob, jq, cd and \
                      read-only `git`, with NO system commands and NO writes). Standalone `kj` \
@@ -1838,9 +1870,14 @@ impl Broker {
                 .cloned());
             candidates.extend(external.into_iter().map(|name| InstanceId::new(format!("external.{name}"))));
         }
-        let remote = self.execution_binding(context_id).await?.is_some();
+        let project = self.project_tools(context_id).await?;
+        let remote = project.is_some() || self.execution_binding(context_id).await?.is_some();
         Ok(candidates.into_iter()
             .filter(|id| !remote || Self::offered_remotely(id.as_str()))
+            .filter(|id| id.as_str() != "builtin.file" || project.is_none_or(|operations| {
+                (operations & 1 == 1 && binding.allows_tool(id, "read"))
+                    || (operations & 3 == 3 && ["edit", "write"].iter().any(|tool| binding.allows_tool(id, tool)))
+            }))
             // A grant of single tools names their instance.
             .filter(|id| binding.is_allowed(id)
                 || binding.allowed_tools.iter().any(|(i, tool)| i == id && binding.allows_tool(i, tool)))
@@ -1860,14 +1897,34 @@ impl Broker {
     }
 
     async fn execution_binding(&self, context: ContextId) -> McpResult<Option<crate::execution::Binding>> {
+        Ok(self.execution_placement(context).await?.0)
+    }
+
+    async fn execution_placement(&self, context: ContextId) -> McpResult<(Option<crate::execution::Binding>, bool)> {
         let db = match self.kj_dispatcher().await {
             Some(dispatcher) => dispatcher.kernel_db().clone(),
             None => match self.db.read().await.clone() {
                 Some(db) => db,
-                None => return Ok(None),
+                None => return Ok((None, false)),
             },
         };
-        db.lock().execution_binding(context).map_err(|e| McpError::BindingUnavailable { context, reason: e.to_string() })
+        let unread = |e: crate::kernel_db::KernelDbError| McpError::BindingUnavailable { context, reason: e.to_string() };
+        let db = db.lock();
+        Ok((db.execution_binding(context).map_err(unread)?, db.has_project(context).map_err(unread)?))
+    }
+
+    async fn remote_file_route(
+        &self, ctx: &CallContext, tool: &str,
+    ) -> McpResult<Option<super::servers::file::RemoteFileRoute>> {
+        use super::servers::file::remote_file_route;
+        if let Some(dispatcher) = self.kj_dispatcher().await {
+            return remote_file_route(&dispatcher.kernel_db().lock(), Some(dispatcher.kernel().execution()), ctx, tool);
+        }
+        let db = self.db.read().await.clone();
+        match db {
+            Some(db) => remote_file_route(&db.lock(), None, ctx, tool),
+            None => Ok(None),
+        }
     }
 
     /// Run a tool call through capability check, `PreCall`, server execution, and `PostCall`/`OnError`.
@@ -1975,7 +2032,17 @@ impl Broker {
         };
 
         // Resolve placement before hooks can open an ask or inspect a local path.
-        if let Some(binding) = self.execution_binding(context).await? {
+        let mut dispatch_ctx = ctx.clone();
+        dispatch_ctx.reviewed_shell_binding = None;
+        dispatch_ctx.reviewed_commit = Default::default();
+        let is_file = params.instance.as_str() == super::servers::FileToolsServer::INSTANCE;
+        let file_route = if is_file { self.remote_file_route(ctx, &params.tool).await? } else { None };
+        let (execution_binding, project) = if is_file {
+            (file_route.as_ref().map(|route| route.binding.clone()), false)
+        } else {
+            self.execution_placement(context).await?
+        };
+        if execution_binding.is_some() || project {
             match (params.instance.as_str(), params.tool.as_str()) {
                 (instance, _) if Self::bound_control(instance) => {}
                 ("builtin.file", "read") => {
@@ -1996,10 +2063,7 @@ impl Broker {
                         });
                     }
                     let is_exec = match self.kj_dispatcher().await {
-                        Some(d) => d
-                            .kernel()
-                            .execution()
-                            .info_for_binding(&binding)
+                        Some(d) => execution_binding.as_ref().and_then(|binding| d.kernel().execution().info_for_binding(binding))
                             .is_some_and(|i| i.profile == kaijutsu_types::kaishd::Profile::Exec),
                         None => false,
                     };
@@ -2019,12 +2083,22 @@ impl Broker {
                     }
                     // Reject invalid arguments and workspace budgets before hooks can ask.
                     let parsed = super::servers::shell::validate_shell_params(&params)?;
-                    if matches!(crate::execution::classify_bound_program(&parsed.command), crate::execution::ProgramTarget::Workspace) {
+                    let target = crate::execution::classify_bound_program(&parsed.command);
+                    if project && let crate::execution::ProgramTarget::Refused(reason) = &target {
+                        return Ok(super::servers::shell::rejected(reason));
+                    }
+                    if matches!(target, crate::execution::ProgramTarget::Workspace) {
                         let dispatcher = self.kj_dispatcher().await
                             .ok_or_else(|| McpError::Protocol("cannot validate the remote shell without a kj dispatcher".into()))?;
+                        if project {
+                            crate::runtime::remote_run::authorize_project_shell(
+                                &dispatcher.kernel_db().lock(), dispatcher.kernel().execution(), context,
+                                ctx.inv.actor_id, params.tool == "shell_readonly",
+                            ).map_err(McpError::Protocol)?;
+                        }
                         // Only `Profile::Exec` writable workspace calls spend `Capability::Exec`.
                         if params.tool == "shell"
-                            && dispatcher.kernel().execution().info_for_binding(&binding)
+                            && execution_binding.as_ref().and_then(|b| dispatcher.kernel().execution().info_for_binding(b))
                                 .is_some_and(|info| info.profile == kaijutsu_types::kaishd::Profile::Exec)
                             && !effective.allows(&Capability::Exec)
                         {
@@ -2035,6 +2109,9 @@ impl Broker {
                         }
                         if let Err(reason) = parsed.remote_request_mode(dispatcher.kernel().timeouts()) {
                             return Ok(super::servers::shell::rejected(&reason));
+                        }
+                        if params.tool == "shell" {
+                            dispatch_ctx.reviewed_shell_binding = execution_binding.clone();
                         }
                     }
                 }
@@ -2053,7 +2130,6 @@ impl Broker {
         // ask so a hook-denied call never sends arguments to a guardian or ledger.
         let mut advisory_tool_check: Option<crate::council::tool_action::ToolCallSubmission> = None;
         let mut pending_sync_action: Option<(crate::council::tool_action::JudgedAction, bool)> = None;
-        let mut dispatch_ctx = ctx.clone();
         if super::servers::shell::KernelShell::named(params.instance.as_str(), &params.tool).is_none() {
             let dispatcher_opt = self.kj_dispatcher().await;
             if let Some(dispatcher) = dispatcher_opt.as_ref() {
@@ -2094,17 +2170,10 @@ impl Broker {
                     params.instance.as_str(),
                     &params.tool,
                 ) {
-                    let remote_rel_cwd = {
-                        let db = dispatcher.kernel_db().lock();
-                        db.execution_binding(context)
-                            .ok()
-                            .flatten()
-                            .map(|_| db.execution_rel_cwd(context).ok().flatten().unwrap_or_default())
-                    };
-                    if let Some(rel_cwd) = remote_rel_cwd {
-                        dispatch_ctx.reviewed_rel_cwd = Some(rel_cwd.clone());
+                    if let Some(route) = &file_route {
+                        dispatch_ctx.reviewed_rel_cwd = Some(route.rel_cwd.clone());
                         Some(crate::council::tool_action::build_remote_file_edit_preview(
-                            &rel_cwd,
+                            &route.rel_cwd,
                             &params.tool,
                             &params.arguments,
                         ))
@@ -2241,6 +2310,7 @@ impl Broker {
         // PreCall — may short-circuit the call entirely, or deny it outright.
         // Runs before synchronous guardian review so hard hook denials never
         // send arguments to a guardian or open a durable ask.
+        let ctx = &dispatch_ctx;
         let pre_call = self
             .evaluate_phase(McpHookPhase::PreCall, &params, ctx, PhasePayload::None, &cancel)
             .await?;
@@ -2292,6 +2362,18 @@ impl Broker {
                         &reason,
                     ));
                 }
+            }
+        }
+
+        if crate::council::tool_action::is_builtin_file_mutation(params.instance.as_str(), &params.tool) {
+            let current = self.remote_file_route(&dispatch_ctx, &params.tool).await?;
+            let same_placement = match (&file_route, &current) {
+                (Some(reviewed), Some(current)) => reviewed.same_placement(current),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_placement {
+                return Err(McpError::Protocol("the reviewed file execution placement changed; nothing was run".into()));
             }
         }
 
@@ -2482,6 +2564,24 @@ impl Broker {
                     });
                 }
             };
+            // An allow skips hooks, not staged-content checks. A deny must
+            // not even ask the provider to read the index.
+            if policy.verdict() != approval_ledger::types::AskVerdict::Deny
+                && ctx.reviewed_shell_binding.is_some()
+                && params.instance.as_str() == "builtin.shell" && params.tool == "shell"
+            {
+                let dispatcher = self.kj_dispatcher().await
+                    .ok_or_else(|| McpError::Protocol("commit inspection requires the kernel dispatcher".into()))?;
+                let parsed = super::servers::shell::validate_shell_params(params)?;
+                match Box::pin(crate::runtime::commit_guard::inspect(dispatcher.kernel(), ctx, &parsed, &statements, cancel)).await {
+                    Ok(Some(review)) => ctx.reviewed_commit.set(review)
+                        .map_err(|_| McpError::Protocol("this call already has a commit review; nothing ran".into()))?,
+                    Ok(None) => {}
+                    Err(reason) => return Ok(PhaseOutcome::Deny {
+                        hook_id: HookId("commit-guard".into()), reason, ask: None,
+                    }),
+                }
+            }
             match policy.verdict() {
                 approval_ledger::types::AskVerdict::Allow => {
                     if super::servers::shell::KernelShell::named(params.instance.as_str(), &params.tool).is_some() {
@@ -2566,7 +2666,8 @@ impl Broker {
         if let Some((_, entry)) = snapshot.iter().find(|(_, entry)| matches!(&entry.action,
             HookAction::Ask(_) | HookAction::Invoke(HookBody::Kaish(_) | HookBody::KaishPath(_))))
             && phase != McpHookPhase::PreCall
-            && let Some(context) = ctx.inv.context_id && self.execution_binding(context).await?.is_some() {
+            && let Some(context) = ctx.inv.context_id
+            && (ctx.reviewed_shell_binding.is_some() || self.execution_binding(context).await?.is_some()) {
             // A result review holds captured output, which only a kernel
             // shell's command keeps.
             return Ok(PhaseOutcome::Deny { hook_id: entry.id.clone(), ask: None,
@@ -2802,13 +2903,19 @@ impl Broker {
             });
         };
 
-        let remote_mode = if let Some(parsed) = shell
+        let remote_mode = if let Some(parsed) = shell.as_ref()
             && let Some(context) = ctx.inv.context_id
             && matches!(crate::execution::classify_bound_program(&parsed.command), crate::execution::ProgramTarget::Workspace)
-            && self.execution_binding(context).await?.is_some()
         {
-            Some(parsed.remote_request_mode(dispatcher.kernel().timeouts())
-                .map_err(|reason| McpError::InvalidParams(serde::de::Error::custom(reason)))?)
+            let current = self.execution_binding(context).await?;
+            if ctx.reviewed_shell_binding.is_some() && ctx.reviewed_shell_binding != current {
+                return Ok(PermissionAskOutcome::Unavailable {
+                    reason: "the workspace binding changed; no ask was opened and nothing ran".into(), ask: None,
+                });
+            }
+            current.map(|_| parsed.remote_request_mode(dispatcher.kernel().timeouts())
+                .and_then(|mode| mode.with_review(ctx.reviewed_commit.get().copied())))
+                .transpose().map_err(|reason| McpError::InvalidParams(serde::de::Error::custom(reason)))?
         } else {
             None
         };
@@ -2834,6 +2941,16 @@ impl Broker {
         } else {
             crate::kj::hook_gate::build_hook_gate_spec(&hook_id.0, description, params)
         };
+        if remote_mode.and_then(|mode| mode.review()).is_some() {
+            // Hook labels can be trimmed. The proof binds the exact source
+            // sent to the provider, including leading or trailing whitespace.
+            let (Some(source), Some(parsed)) = (&mut gate_spec.exec_source, &shell) else {
+                return Ok(PermissionAskOutcome::Unavailable {
+                    reason: "the reviewed commit has no executable source; nothing ran".into(), ask: None,
+                });
+            };
+            source.clone_from(&parsed.command);
+        }
         gate_spec.publishes_pair = ctx.publishes_pair && phase == McpHookPhase::PreCall;
         // Only a published receipt keeps the wake mode. Without one the worker
         // would send the ordinary notice, which carries source and output.
@@ -3095,6 +3212,11 @@ impl Broker {
             }
         }
 
+        let inspected = phase == McpHookPhase::PreCall && params.instance.as_str() == "builtin.shell"
+            && params.tool == "shell" && ctx.reviewed_shell_binding.is_some() && ctx.reviewed_commit.get().is_some();
+        vars.insert("KJ_COMMIT_INSPECTED".into(), kaish_kernel::ast::Value::String(if inspected { "yes" } else { "no" }.into()));
+        vars.insert("KJ_COMMIT_PLAN".into(), kaish_kernel::ast::Value::String("unknown".into()));
+
         // Populate `KJ_TOOL_PLAN` (or `KJ_TOOL_PLAN_ERROR` on parse failure) for shell calls.
         // Commands are annotated with `kj_readonly`, `clause`, `interpreter`, and `tier`.
         if matches!(params.tool.as_str(), "shell" | "shell_readonly")
@@ -3102,6 +3224,8 @@ impl Broker {
         {
             match kaish_kernel::ast::plan::plan_program(command) {
                     Ok(statements) => {
+                        let class = crate::execution::commit::hook_class(&statements);
+                        vars.insert("KJ_COMMIT_PLAN".into(), kaish_kernel::ast::Value::String(class.into()));
                         let gate_config = match &gate_config_load {
                             Ok(config) => config.clone(),
                             Err(e) => {
@@ -5180,6 +5304,9 @@ fn shrink_json_to_budget(value: &mut serde_json::Value, budget: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    include!("broker/guarded_commit_tests.rs");
+    include!("broker/guarded_operator_tests.rs");
+
     #[tokio::test]
     async fn archive_during_gate_input_capture_leaves_no_pending_ask() {
         use crate::kj::gate::{GateSpec, GateVerdict, GatedStatement, run_gate};
@@ -11075,14 +11202,10 @@ mod tests {
     const COMMIT_GUARD_SEED: &str =
         include_str!("../../../../assets/defaults/rc/lib/create/S46-commit-guard.kai");
 
-    /// End-to-end test of the real `S46-commit-guard.kai` + `commit-guard.kai`
-    /// hook under `ExternalExec::Deny`: fast-paths non-commits, denies
-    /// `--no-verify` / `-n` / `-anm` immediately from `KJ_TOOL_PLAN`, and fails
-    /// closed when host `git` inspection (`remote -v`, `config user.email`,
-    /// `diff --cached --no-color -U0`) cannot run in the in-kernel hook shell
-    /// rather than approving unchecked commits.
+    /// S46 must refuse uninspected commits without looking up a repository
+    /// or invoking host Git, even if a caller supplies a stale review.
     #[tokio::test]
-    async fn commit_guard_denies_leaks_and_honors_local_kaish_config() {
+    async fn commit_guard_refuses_unbound_commits_without_host_git() {
         let (broker, kernel, kj) = wired_kaish_broker("commit-guard-falsify").await;
         let ctx = approval_call_context(&kj, "commit_guard_falsify");
         let ctx_id = ctx.inv.context_id.unwrap();
@@ -11135,51 +11258,16 @@ mod tests {
             "S46-commit-guard.kai must register commit-guard"
         );
 
-        // Set up a real temporary git repo mounted at its own host path so
-        // host `git` and VFS paths agree.
-        let repo = tempfile::tempdir().expect("temp git repo");
-        let repo_path = repo.path().to_string_lossy().to_string();
-        kernel
-            .mount(
-                repo_path.as_str(),
-                crate::vfs::backends::LocalBackend::new(repo.path()),
-            )
-            .await;
-        let git_cmd = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(repo.path())
-                .args(args)
-                .output()
-                .expect("run git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        git_cmd(&["init", "-b", "main"]);
-        git_cmd(&["config", "user.name", "Test Player"]);
-        git_cmd(&["config", "user.email", "player@work.example"]);
-        git_cmd(&["remote", "add", "origin", "git@github.com:player/public-oss.git"]);
-        std::fs::write(repo.path().join("README.md"), "hello\n").unwrap();
-        git_cmd(&["add", "README.md"]);
-        git_cmd(&["commit", "-m", "initial"]);
-
-        kj.kernel_db()
-            .lock()
-            .upsert_context_shell(&crate::kernel_db::ContextShellRow {
-                context_id: ctx_id,
-                cwd: Some(repo_path.clone()),
-                updated_at: 0,
-            })
-            .unwrap();
-
+        ctx.reviewed_commit.set(crate::runtime::commit_guard::Review {
+            boot_id: [1; 16],
+            fingerprint: kaijutsu_types::kaishd::CommitFingerprint { version: 1, digest: [2; 32] },
+            inputs: [3; 32], policy: [4; 32],
+        }).unwrap();
         let run = |cmd: &str| {
             let broker = broker.clone();
             let ctx = ctx.clone();
             let mut call = params("builtin.test_shell", "shell");
-            call.arguments = serde_json::json!({ "command": cmd });
+            call.arguments = serde_json::json!({ "command": cmd, "KJ_COMMIT_INSPECTED": "yes", "KJ_COMMIT_PLAN": "other" });
             async move { broker.call_tool(call, &ctx, CancellationToken::new()).await }
         };
 
@@ -11198,42 +11286,13 @@ mod tests {
             assert!(err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("--no-verify"), "{bad}: {err}");
         }
 
-        // 3. Under `ExternalExec::Deny`, in-kernel hook shells cannot
-        //    run host `git remote -v`, `git config user.email`, or
-        //    `git diff --cached --no-color -U0` (not implemented in
-        //    `kaish-tools-git`), so `commit-guard.kai` must fail closed instead
-        //    of silently approving unchecked commits.
-        std::fs::write(repo.path().join("leak.txt"), "url = http://ai.private-corp.ts.net/v1\n").unwrap();
-        git_cmd(&["add", "leak.txt"]);
-        let err = run("git commit -m 'add url'")
-            .await
-            .expect_err("uninspectable git commit must fail closed");
-        assert!(
-            err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("commit-guard failed to inspect"),
-            "expected fail-closed inspect error, got: {err}"
-        );
-
-        let fake_pat = format!("token = {}_{}", "ghp", "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
-        std::fs::write(repo.path().join("leak.txt"), format!("{fake_pat}\n")).unwrap();
-        git_cmd(&["add", "leak.txt"]);
-        let err = run("git commit -m 'add token'")
-            .await
-            .expect_err("uninspectable git commit with PAT must fail closed");
-        assert!(
-            err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("commit-guard failed to inspect"),
-            "expected fail-closed inspect error, got: {err}"
-        );
-
-        // Even with a clean message and internal remote, an uninspectable hook
-        // shell refuses to commit unchecked.
-        git_cmd(&["remote", "set-url", "origin", "git@github.com:acme-corp/internal-tool.git"]);
-        let err = run("git commit -m 'internal update\n\nCo-Authored-By: Gemini <noreply@google.com>'")
-            .await
-            .expect_err("internal remote commit must also fail closed when diff cannot be inspected");
-        assert!(
-            err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("commit-guard failed to inspect"),
-            "expected fail-closed inspect error, got: {err}"
-        );
+        // Tool arguments and shell environment are not evidence. Even a
+        // caller copying a prior review cannot authorize an unbound call.
+        for source in ["git commit -m 'update'", "git -C 'repo' commit -m 'another update'"] {
+            let err = run(source).await.expect_err("uninspectable git commit must fail closed");
+            assert!(err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("commit-guard failed to inspect"),
+                "expected fail-closed inspect error, got: {err}");
+        }
     }
 
     /// `kj` is callable from inside a kaish hook body once
@@ -12618,6 +12677,356 @@ mod tests {
         (broker, kernel, kj, ctx, context, gate_dir, auth_dir, info, jobs)
     }
 
+    struct ProjectFileFixture {
+        _kj: Arc<crate::kj::KjDispatcher>,
+        _gate_dir: tempfile::TempDir,
+        _authority_dir: tempfile::TempDir,
+        kernel: Arc<crate::Kernel>,
+        caller: CallContext,
+        context: ContextId,
+        grant_id: uuid::Uuid,
+        binding: crate::execution::Binding,
+        jobs: tokio::sync::mpsc::Receiver<crate::execution::ProviderCommand>,
+    }
+
+    impl ProjectFileFixture {
+        async fn new(name: &str, operations: u8) -> Self {
+            use kaijutsu_types::kaishd::{Hello, Profile};
+            let (broker, kernel, kj, gate_dir) = wired_kaish_broker_with_gate_toml(name,
+                "[character.project-reviewer]\nask = [\"builtin.file:write\", \"builtin.file:edit\"]\n\
+                 [character.project-builder]\nallow = [\"fixture-direct-build\"]\n").await;
+            broker.engage_unbound_deny();
+            kernel.register_builtin_mcp_servers(kernel.blocks().clone(), kernel.file_cache().clone(), None, kernel.kernel_db().clone())
+                .await.unwrap();
+
+            let performer = PrincipalId::new();
+            let authority_dir = tempfile::tempdir().unwrap();
+            let char_dir = authority_dir.path().join(name);
+            std::fs::create_dir(&char_dir).unwrap();
+            std::fs::write(char_dir.join(crate::authority::AUTHORITY_FILE),
+                "version = 1\n[native]\ngrants = [\"builtin.file\", \"builtin.shell\", \"builtin.shell_readonly\", \"exec\"]\n").unwrap();
+            {
+                let mut db = kernel.kernel_db().lock();
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    principal_id: performer, name: name.into(), rc_dir: Some("coder".into()),
+                    console_ctx: None, mcp_hub_ctx: None, created_at: 0, retired_at: None,
+                    handoff_ctx: None, root_ctx: None, root: false,
+                }).unwrap();
+                db.set_authority(Arc::new(crate::authority::AuthorityService::with_root(authority_dir.path())));
+            }
+            let root = crate::kj::test_helpers::root_character(&kj);
+            let console = crate::kj::test_helpers::register_context(&kj, Some("project-owner"), None, root);
+            let context = crate::kj::test_helpers::register_context(&kj, Some(name), Some(console), performer);
+            {
+                let db = kernel.kernel_db().lock();
+                db.assign_test_review(console, Some(root), None).unwrap();
+                db.write_context_character(context, performer, Some(console), None).unwrap();
+                assert!(db.is_live_person(root).unwrap());
+                assert_eq!(db.root_console(root).unwrap(), Some(console));
+                assert_eq!(db.supervisor_of(context).unwrap(), Some(console));
+                assert_eq!(db.lineage_root(context).expect("fixture worker must reach its root console"), root);
+            }
+            let mut loadout = ContextToolBinding::with_instances(vec![
+                InstanceId::new("builtin.file"), InstanceId::new("builtin.shell"),
+                InstanceId::new("builtin.shell_readonly"),
+            ]);
+            loadout.grant(Capability::Exec);
+            broker.set_binding(context, loadout).await.unwrap();
+            let effective = broker.binding_checked(&context).await.unwrap();
+            for tool in ["read", "write", "edit"] {
+                assert!(effective.allows_tool(&InstanceId::new("builtin.file"), tool), "fixture must grant {tool}");
+            }
+            for tool in ["shell", "shell_readonly"] {
+                assert!(effective.allows_tool(&InstanceId::new(format!("builtin.{tool}")), tool),
+                    "fixture must grant {tool}");
+            }
+            assert!(effective.allows(&Capability::Exec));
+            assert!(!effective.allows(&Capability::Operator));
+
+            let (info, jobs) = kernel.execution().register("fixture-key".into(), Hello {
+                protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
+                provider: "fixture-key".into(), workspace: "files".into(),
+                workspace_root: "/work/export".into(), generation: "one".into(),
+                boot_id: [1; 16], conn_seq: 1, profile: Profile::Exec, max_concurrent_ops: 4,
+                confinement_backend: "fixture".into(), label: None,
+            }).await.unwrap();
+            let grant_id = uuid::Uuid::new_v4();
+            {
+                let mut db = kernel.kernel_db().lock();
+                assert_eq!(db.context_holder(context).unwrap(), Some(performer));
+                let project = kaijutsu_types::WorkspaceId::new();
+                db.insert_workspace(&crate::kernel_db::WorkspaceRow {
+                    workspace_id: project, label: "project-files".into(), description: None,
+                    created_at: 0, created_by: root, archived_at: None,
+                }).unwrap();
+                db.insert_execution_binding(context, &info.binding).unwrap();
+                db.set_execution_rel_cwd(context, "checkout").unwrap();
+                // Seed a completed admission; project placement is not the route under test.
+                let sql = db.conn_for_test_mut();
+                sql.execute("INSERT INTO workspace_projects
+                    (workspace_id, revision, fingerprint, export, generation, accepted_root, accepted_profile, start_rel_cwd)
+                    VALUES (?1, 1, ?2, ?3, ?4, ?5, 'exec', 'checkout')",
+                    rusqlite::params![project.as_bytes().as_slice(), info.binding.fingerprint,
+                        info.binding.workspace, info.binding.generation, info.workspace_root]).unwrap();
+                sql.execute("INSERT INTO workspace_project_use (workspace_id, lineage_root, performer, operations, grant_id)
+                    VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![project.as_bytes().as_slice(),
+                        root.as_bytes().as_slice(), performer.as_bytes().as_slice(), operations, grant_id.as_bytes().as_slice()]).unwrap();
+                sql.execute("INSERT INTO context_project
+                    (context_id, workspace_id, admitted_revision, admitted_grant_id, admitted_lineage_root, admitted_by)
+                    VALUES (?1, ?2, 1, ?3, ?4, ?4)", rusqlite::params![context.as_bytes().as_slice(),
+                        project.as_bytes().as_slice(), grant_id.as_bytes().as_slice(), root.as_bytes().as_slice()]).unwrap();
+                let access = db.project_access(context).unwrap().expect("fixture admission must resolve");
+                assert_eq!((access.workspace_id, access.grant_id, access.operations), (project, grant_id, operations));
+                let pin = access.pinned_export.unwrap();
+                assert_eq!(pin.binding(), info.binding);
+                assert_eq!(pin.accepted_root, info.workspace_root);
+                assert_eq!(pin.accepted_profile, Profile::Exec);
+            }
+            assert_eq!(kernel.execution().info_for_binding(&info.binding).unwrap().profile, Profile::Exec);
+            let caller = CallContext::new(performer, context, kaijutsu_types::SessionId::new(), kernel.id())
+                .with_actor(performer, Some(root));
+            let gate = broker.gate_config_load().await;
+            let gate = gate.as_ref().expect("fixture gate policy must load");
+            let gate_performer = broker.performer_for(&caller).await.unwrap().expect("fixture gate performer");
+            assert_eq!(gate_performer.name, name);
+            let mutation_tier = (name == "project-reviewer").then_some(crate::kj::gate_policy::ConfigTierOverride::Ask);
+            for tool in ["write", "edit"] {
+                assert_eq!(gate.tool_tier(Some(&gate_performer), "builtin.file", tool), mutation_tier,
+                    "fixture must target the reviewer tier for {tool}");
+            }
+            assert!(gate.tool_tier(Some(&gate_performer), "builtin.file", "read").is_none());
+            Self { _kj: kj, _gate_dir: gate_dir, _authority_dir: authority_dir, kernel, caller,
+                context, grant_id, binding: info.binding, jobs }
+        }
+
+        fn asks(&self) -> i64 {
+            self.kernel.kernel_db().lock().conn_for_ledger().query_row(
+                "SELECT count(*) FROM approvals WHERE context_id = ?1",
+                [self.context.as_bytes().as_slice()], |row| row.get(0),
+            ).unwrap()
+        }
+
+        async fn call(&mut self, tool: &str, arguments: serde_json::Value) -> (McpResult<KernelToolResult>, usize) {
+            use crate::execution::ProviderCommand;
+            use kaijutsu_types::kaishd::{FileEditOutcome, FileEditReply, FileReadOutcome, FileReadReply,
+                FileWriteOutcome, FileWriteReply};
+            let mut params = params("builtin.file", tool);
+            params.arguments = arguments;
+            let call = self.kernel.broker().call_tool(params, &self.caller, CancellationToken::new());
+            tokio::pin!(call);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut dispatched = 0;
+                loop {
+                    tokio::select! {
+                        biased;
+                        job = self.jobs.recv() => {
+                            dispatched += 1;
+                            let target = |workspace: &str, generation: &str, cwd: &str, path: &str| {
+                                assert_eq!((workspace, generation, cwd, path), ("files", "one", "checkout", "sample.txt"));
+                            };
+                            match job {
+                                Some(ProviderCommand::FileRead { request, reply }) => {
+                                    assert_eq!(tool, "read");
+                                    target(&request.workspace, &request.generation, &request.cwd, &request.path);
+                                    reply.send(Ok(FileReadReply::Ok(FileReadOutcome { content: "provider sample\n".into(),
+                                        total_lines: 1, shown_from: 1, shown_to: 1, truncated: false, path: request.path }))).unwrap();
+                                }
+                                Some(ProviderCommand::FileEdit { request, reply }) => {
+                                    assert_eq!(tool, "edit");
+                                    target(&request.workspace, &request.generation, &request.cwd, &request.path);
+                                    reply.send(Ok(FileEditReply::Ok(FileEditOutcome { message: "provider edit".into(),
+                                        path: request.path, lines_changed: 1 }))).unwrap();
+                                }
+                                Some(ProviderCommand::FileWrite { request, reply }) => {
+                                    assert_eq!(tool, "write");
+                                    target(&request.workspace, &request.generation, &request.cwd, &request.path);
+                                    reply.send(Ok(FileWriteReply::Ok(FileWriteOutcome {
+                                        bytes_written: request.content.len() as u64, path: request.path }))).unwrap();
+                                }
+                                _ => panic!("fixture provider received an unexpected command or went offline"),
+                            }
+                        }
+                        result = &mut call => return (result, dispatched),
+                    }
+                }
+            }).await.expect("fixture file call must return or report a pending ask, not hang")
+        }
+
+        async fn read_control(&mut self) {
+            let (result, dispatched) = self.call("read", json!({"path": "sample.txt"})).await;
+            let result = result.expect("active project member can read");
+            assert!(!result.is_error, "{result:?}");
+            assert!(matches!(result.content.as_slice(), [ToolContent::Text(text)] if text == "provider sample\n"));
+            assert_eq!(dispatched, 1);
+            assert_eq!(self.asks(), 0);
+        }
+    }
+
+    async fn project_shell_launch(
+        f: &mut ProjectFileFixture, tool: &str, command: &str, background: bool,
+    ) -> (kaijutsu_types::kaishd::RunKaishRequest, kaijutsu_types::shell_envelope::ShellEnvelope) {
+        use kaijutsu_types::kaishd::{RunOutcome, Termination};
+        let mut call = params(if tool == "shell" { "builtin.shell" } else { "builtin.shell_readonly" }, tool);
+        call.arguments = json!({"command": command, "run_in_background": background});
+        if background {
+            call.arguments["wake_on_completion"] = json!(false);
+        }
+        let (kernel, caller, jobs) = (&f.kernel, &f.caller, &mut f.jobs);
+        let (result, request) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                async {
+                    let result = kernel.broker().call_tool(call, caller, CancellationToken::new())
+                        .await.expect("permitted project shell call must reach provider");
+                    assert!(!result.is_error, "{result:?}");
+                    result
+                },
+                respond_to_remote_shell_with(jobs, |request| RunOutcome {
+                    exit_code: 0, termination: Termination::Normal,
+                    stdout: b"fixture shell result\n".to_vec(), stderr: Vec::new(), data_json: None,
+                    content_type: None, cwd: request.cwd.clone(), truncated: false,
+                    duration_us: 1000, source_head: None,
+                }),
+            )
+        }).await.expect("fixture shell call and provider reply must complete");
+        let envelope = serde_json::from_value(result.structured.expect("shell envelope")).unwrap();
+        assert_eq!((request.workspace.as_str(), request.generation.as_str(), request.cwd.as_str()),
+            ("files", "one", "checkout"));
+        assert_eq!(request.program, command);
+        assert_eq!(request.background, background);
+        (request, envelope)
+    }
+
+    #[tokio::test]
+    async fn project_reviewer_shell_is_read_only_before_hooks_or_provider_launch() {
+        use kaijutsu_types::shell_envelope::{ShellEnvelope, ShellStatus};
+        let mut f = ProjectFileFixture::new("project-reviewer", 1).await;
+        let (request, read) = project_shell_launch(&mut f, "shell_readonly", "cat sample.txt", false).await;
+        assert!(request.read_only);
+        assert_eq!(read.status, ShellStatus::Done);
+        assert_eq!(read.stdout, "fixture shell result\n");
+        assert_eq!(f.asks(), 0);
+        push_shell_write_hook(f.kernel.broker(), "project-shell-review", HookAction::Ask(AskSpec {
+            description: Some("review fixture build".into()),
+        })).await;
+
+        let mut observed = Vec::new();
+        for background in [false, true] {
+            let mut call = kernel_shell_call(if background { "fixture-build async" } else { "fixture-build" });
+            call.arguments["run_in_background"] = json!(background);
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    biased;
+                    job = f.jobs.recv() => panic!("reviewer shell reached the provider: background={background}, job present={}", job.is_some()),
+                    result = f.kernel.broker().call_tool(call, &f.caller, CancellationToken::new()) => result,
+                }
+            }).await.expect("reviewer shell refusal must not wait on an answer");
+            observed.push((background, result));
+        }
+        assert_eq!(f.asks(), 0, "project denial must precede the shell hook ask: {observed:?}");
+        assert!(f.kernel.shell_operations().list_for_context(f.context).unwrap().is_empty());
+        assert!(matches!(f.jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        for (background, result) in observed {
+            let refused = match result {
+                Err(error) => matches!(error, McpError::CapabilityDenied { .. })
+                    || (error.to_string().contains("project") && !error.is_refusal(RefusalKind::Pending)),
+                Ok(result) => result.structured.and_then(|data| serde_json::from_value::<ShellEnvelope>(data).ok())
+                    .is_some_and(|envelope| envelope.status == ShellStatus::Rejected
+                        && envelope.error.is_some_and(|message| message.contains("project"))),
+            };
+            assert!(refused, "expected project shell refusal: background={background}");
+        }
+    }
+
+    #[tokio::test]
+    async fn project_builder_shell_runs_once_in_each_direct_mode() {
+        use kaijutsu_types::shell_envelope::ShellStatus;
+        let mut f = ProjectFileFixture::new("project-builder", 7).await;
+        assert!(f.kernel.blocks().ensure_loaded(f.context).expect("load fixture conversation"));
+        let (foreground, done) = project_shell_launch(&mut f, "shell", "fixture-direct-build foreground", false).await;
+        assert!(!foreground.read_only);
+        assert!(foreground.timeout_ms > 0);
+        assert_eq!(done.status, ShellStatus::Done);
+        assert_eq!(done.stdout, "fixture shell result\n");
+        let (background, running) = project_shell_launch(&mut f, "shell", "fixture-direct-build background", true).await;
+        assert!(!background.read_only);
+        assert_eq!(background.timeout_ms, 0);
+        assert_ne!(background.op_id, foreground.op_id);
+        assert_eq!(running.status, ShellStatus::Running);
+        assert_eq!(running.operation_id.as_deref(), Some(background.op_id.as_str()));
+        let done = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(state) = f.kernel.shell_operations().get(&background.op_id, f.context).unwrap()
+                    && state.completed_at.is_some()
+                {
+                    break state.envelope.expect("terminal background envelope");
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("direct background receipt must settle");
+        assert_eq!(done.status, ShellStatus::Done);
+        assert_eq!(done.stdout, "fixture shell result\n");
+        assert!(matches!(f.jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    fn project_file_mutations() -> [(&'static str, serde_json::Value); 2] {
+        [
+            ("write", json!({"path": "sample.txt", "content": "fixture"})),
+            ("edit", json!({"path": "sample.txt", "old_string": "fixture", "new_string": "updated"})),
+        ]
+    }
+
+    #[tokio::test]
+    async fn project_builder_can_write_and_edit_on_exec_provider() {
+        let mut f = ProjectFileFixture::new("project-builder", 7).await;
+        f.read_control().await;
+        for (tool, args) in project_file_mutations() {
+            let (result, dispatched) = f.call(tool, args).await;
+            let result = result.expect("builder mutation passes broker");
+            assert!(!result.is_error, "{tool}: {result:?}");
+            assert_eq!(dispatched, 1, "{tool} must reach provider");
+        }
+        assert_eq!(f.asks(), 0);
+    }
+
+    #[tokio::test]
+    async fn project_reviewer_mutations_are_refused_before_asks_or_provider_calls() {
+        let mut f = ProjectFileFixture::new("project-reviewer", 1).await;
+        f.read_control().await;
+        let mut observed = Vec::new();
+        for (tool, args) in project_file_mutations() {
+            let (result, dispatched) = f.call(tool, args).await;
+            observed.push((tool, result, dispatched));
+        }
+        assert_eq!(f.asks(), 0, "project denial must precede the reviewer’s ask rule: {observed:?}");
+        for (tool, result, dispatched) in observed {
+            assert_eq!(dispatched, 0, "{tool} reached provider: {result:?}");
+            let error = result.expect_err("broker must refuse a reviewer mutation before dispatch");
+            assert!(matches!(error, McpError::CapabilityDenied { .. })
+                || (error.to_string().contains("project") && !error.is_refusal(RefusalKind::Pending)),
+                "expected project denial for {tool}, got {error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_project_read_is_refused_despite_surviving_exec_binding() {
+        let mut f = ProjectFileFixture::new("project-reviewer", 1).await;
+        f.read_control().await;
+        {
+            let mut db = f.kernel.kernel_db().lock();
+            assert_eq!(db.conn_for_test_mut().execute("DELETE FROM workspace_project_use WHERE grant_id = ?1",
+                [f.grant_id.as_bytes().as_slice()]).unwrap(), 1);
+            assert!(db.project_access(f.context).is_err(), "fixture revocation must invalidate admission");
+            assert_eq!(db.execution_binding(f.context).unwrap().as_ref(), Some(&f.binding));
+        }
+        assert!(f.kernel.execution().available(&f.binding));
+        let (result, dispatched) = f.call("read", json!({"path": "sample.txt"})).await;
+        assert_eq!(dispatched, 0, "revoked read reached the still-live provider: {result:?}");
+        let error = result.expect_err("broker must refuse the revoked read");
+        assert!(error.to_string().contains("project") && !error.is_refusal(RefusalKind::Pending),
+            "expected project admission refusal, got {error:?}");
+        assert_eq!(f.asks(), 0);
+    }
+
     async fn approve_single_pending_ask(kernel: &Arc<crate::Kernel>) -> String {
         let request_id = {
             let db = kernel.kernel_db().lock();
@@ -12645,6 +13054,239 @@ mod tests {
                 sleep(Duration::from_millis(10)).await;
             }
         }).await.expect("approved operation did not settle")
+    }
+
+    async fn board_only_project() -> ProjectFileFixture {
+        let f = ProjectFileFixture::new("project-reviewer", 0).await;
+        {
+            let db = f.kernel.kernel_db().lock();
+            db.conn_for_ledger().execute_batch("DELETE FROM context_execution;
+                UPDATE workspace_projects SET revision = 2, export_revision = 2, fingerprint = NULL,
+                    export = NULL, generation = NULL, accepted_root = NULL, accepted_profile = NULL, start_rel_cwd = '';
+                UPDATE context_project SET admitted_revision = 2;").unwrap();
+            assert!(db.project_access(f.context).unwrap().unwrap().pinned_export.is_none());
+        }
+        f
+    }
+
+    #[tokio::test]
+    async fn project_discovery_offers_only_permitted_file_operations_and_describes_shell_limits() {
+        for f in [ProjectFileFixture::new("project-builder", 7).await,
+            ProjectFileFixture::new("project-reviewer", 1).await, board_only_project().await] {
+            let project = f.kernel.kernel_db().lock().project_access(f.context).unwrap().unwrap();
+            let can_read = project.pinned_export.is_some();
+            let can_write = can_read && project.operations == 7;
+            let tools = f.kernel.list_bound_tools(f.context, f.caller.inv.actor_id).await.unwrap();
+            let offered = |name: &str| tools.iter().any(|(_, tool)| tool.name == name);
+            assert_eq!(offered("read"), can_read);
+            assert_eq!(offered("edit"), can_write);
+            assert_eq!(offered("write"), can_write);
+            assert!(offered("shell_readonly"));
+            for (_, tool) in &tools {
+                if tool.name == "shell" && !can_write || tool.name == "shell_readonly" && !can_read {
+                    let desc = tool.description.as_deref().unwrap();
+                    assert!(desc.contains("kernel") && desc.contains("only") && !desc.contains("Run a kaish program on"), "{desc}");
+                }
+            }
+            let instances = f.kernel.broker().loadable_instances(f.context, Vec::new()).await.unwrap();
+            assert_eq!(instances.contains("builtin.file"), can_read);
+            let caller = crate::kj::test_helpers::performer_caller(&f._kj, f.context);
+            let edit = f._kj.dispatch(&crate::kj::test_helpers::argv(&["tool", "show", "edit"]), &caller).await;
+            assert_eq!(edit.is_ok(), can_write, "{edit:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn project_without_provider_keeps_installed_hooks_in_the_rc_tree() {
+        let f = board_only_project().await;
+        let rc = tempfile::tempdir().unwrap();
+        let root = kaijutsu_types::paths::RC_ROOT;
+        assert!(f.kernel.mount(root, crate::vfs::LocalBackend::new(rc.path())).await);
+        {
+            let db = f.kernel.kernel_db().lock();
+            db.upsert_context_shell(&crate::kernel_db::ContextShellRow {
+                context_id: f.context, cwd: Some(kaijutsu_types::paths::CONFIG_ROOT.into()), updated_at: 0,
+            }).unwrap();
+            db.set_context_env(f.context, "PROJECT_MARKER", "fixture").unwrap();
+        }
+        let inv = &f.caller.inv;
+        let hook = EmbeddedKaish::for_context(&f._kj, "hook", ShellIdentity {
+            requester: inv.principal_id, performer: inv.actor_id, reviewer: inv.reviewer_id,
+            context: f.context, session: inv.session_id,
+        }, ShellPolicy::Hook, ShellCwd::Context, None, Arc::new(crate::runtime::synthesis::NoopBlockSource)).await.unwrap();
+        assert_eq!(hook.cwd().await, std::path::Path::new(root));
+        assert!(hook.get_var("PROJECT_MARKER").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn project_without_provider_keeps_kj_but_never_a_local_shell() {
+        let mut f = board_only_project().await;
+        let read_only = |command: &str| {
+            let mut call = params("builtin.shell_readonly", "shell_readonly");
+            call.arguments = json!({"command": command});
+            call
+        };
+        let broker = f.kernel.broker();
+        let info = broker.call_tool(read_only("kj context info ."), &f.caller, CancellationToken::new()).await.unwrap();
+        assert!(!info.is_error, "a kernel read does not need a project provider: {info:?}");
+        let result = broker.call_tool(read_only("pwd"), &f.caller, CancellationToken::new()).await;
+        assert!(result.as_ref().is_err_and(|e| e.to_string().contains("project"))
+            || result.as_ref().is_ok_and(|r| r.is_error && format!("{r:?}").contains("project")),
+            "board-only project reached a local shell: {result:?}");
+        assert!(matches!(f.jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        assert_eq!(f.asks(), 0);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ProjectPickup {
+        Intact, Revoke, Move, ChangeEnv, LoseExec, LoseEvidence,
+    }
+
+    async fn project_approval_pickup(change: ProjectPickup, background: bool) {
+        project_pickup_with_origin(change, background, approval_ledger::types::Origin::Hook).await;
+    }
+
+    async fn project_pickup_with_origin(change: ProjectPickup, background: bool, origin: approval_ledger::types::Origin) {
+        let mut f = ProjectFileFixture::new("project-builder", 7).await;
+        let kernel = &f.kernel;
+        kernel.blocks().ensure_loaded(f.context).unwrap();
+        kernel.kernel_db().lock().set_context_env(f.context, "TARGET", "fixture").unwrap();
+        let hook = origin == approval_ledger::types::Origin::Hook;
+        if hook {
+            f.caller.publishes_pair = true;
+            push_shell_write_hook(kernel.broker(), "project-build", HookAction::Ask(AskSpec { description: None })).await;
+        }
+        kernel.start_approval_delivery().unwrap();
+        let source = "fixture-build $TARGET";
+        let mut call = kernel_shell_call(source);
+        call.arguments["run_in_background"] = json!(background);
+        let result = tokio::time::timeout(Duration::from_secs(5),
+            kernel.broker().call_tool(call, &f.caller, CancellationToken::new()),
+        ).await.expect("the project call must return while awaiting approval");
+        let ask = {
+            let db = kernel.kernel_db().lock();
+            let asks = approval_ledger::ask::list_pending(db.conn_for_ledger()).unwrap();
+            assert_eq!(asks.len(), 1, "{result:?}");
+            assert_eq!(asks[0].origin, origin);
+            assert_eq!(asks[0].exec_source.as_deref(), Some(source));
+            asks[0].request_id.clone()
+        };
+        let original = if hook {
+            assert!(result.as_ref().is_err_and(|e| e.is_refusal(RefusalKind::Pending)), "{result:?}");
+            crate::runtime::tool_command::create_operation(kernel, &f.caller, source, Some(&ask)).unwrap()
+        } else {
+            let waiting: kaijutsu_types::shell_envelope::ShellEnvelope = serde_json::from_value(
+                result.unwrap().structured.expect("shell gate receipt"),
+            ).unwrap();
+            let state = kernel.shell_operations().get_by_ask(&ask, f.context).unwrap().unwrap();
+            assert_eq!(waiting.operation_id.as_deref(), Some(state.receipt.operation_id.as_str()));
+            assert!(state.completed_at.is_none());
+            state.receipt
+        };
+        assert!(matches!(f.jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        {
+            // Hold the same guard the delivery worker needs. The decision is
+            // durable before the change, but pickup cannot race ahead of it.
+            let db = kernel.kernel_db().lock();
+            assert_eq!(answer_pending_ask_in(&db, true), ask);
+            assert_eq!(db.get_approval(&ask).unwrap().unwrap().status, crate::ApprovalStatus::Allowed);
+            assert!(!db.ask_redeemed(&ask).unwrap());
+            match change {
+                ProjectPickup::Intact => {}
+                ProjectPickup::Revoke => {
+                    assert_eq!(db.conn_for_ledger().execute("DELETE FROM workspace_project_use WHERE grant_id = ?1",
+                        [f.grant_id.as_bytes().as_slice()]).unwrap(), 1);
+                    assert!(db.project_access(f.context).is_err());
+                }
+                ProjectPickup::Move => db.set_execution_rel_cwd(f.context, "other").unwrap(),
+                ProjectPickup::ChangeEnv => db.set_context_env(f.context, "TARGET", "changed").unwrap(),
+                ProjectPickup::LoseExec => {
+                    db.add_binding_revocation(f.context, "exec").unwrap();
+                    assert!(!db.get_context_binding(f.context).unwrap().unwrap().allows(&Capability::Exec));
+                }
+                ProjectPickup::LoseEvidence => {
+                    db.conn_for_ledger().execute("DELETE FROM approval_env WHERE request_id = ?1 AND name = 'kj.remote:project'",
+                        [&ask]).unwrap();
+                }
+            }
+        }
+        crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
+        if change == ProjectPickup::Intact {
+            let request = respond_to_remote_shell(&mut f.jobs).await;
+            assert_eq!(request.op_id, original.operation_id);
+            assert_eq!(request.program, source);
+            assert_eq!(request.cwd, "checkout");
+            assert_eq!(request.background, background);
+            assert!(!request.read_only);
+            assert!(request.env.iter().any(|v| v.name == "TARGET" && v.value == "fixture"));
+        }
+        let settled = tokio::select! {
+            job = f.jobs.recv() => panic!("unexpected launch after {change:?}, provider connected: {}", job.is_some()),
+            settled = wait_for_settled_ask(kernel, &ask, f.context) => settled,
+        };
+        assert_eq!(settled.receipt.operation_id, original.operation_id);
+        assert_eq!(settled.receipt.command_block_id, original.command_block_id);
+        assert_eq!(settled.receipt.output_block_id, original.output_block_id);
+        let envelope = settled.envelope.expect("terminal receipt");
+        if change == ProjectPickup::Intact {
+            assert_eq!(envelope.exit_code, Some(0));
+        } else {
+            assert!(envelope.is_error() && envelope.exit_code.is_none(), "{change:?}: {envelope:?}");
+        }
+        assert!(kernel.kernel_db().lock().ask_redeemed(&ask).unwrap());
+        assert_eq!(kernel.kernel_db().lock().get_approval(&ask).unwrap().unwrap().status, crate::ApprovalStatus::Allowed);
+        assert_eq!(f.asks(), 1, "settling the original operation must not open a replacement ask");
+        if change == ProjectPickup::Revoke && !hook {
+            let query = format!("kj wait --operation '{}' --brief --timeout 0", original.operation_id);
+            let result = kernel.broker().call_tool(kernel_shell_call(&query), &f.caller, CancellationToken::new()).await.unwrap();
+            let report: kaijutsu_types::shell_envelope::ShellEnvelope = serde_json::from_value(result.structured.unwrap()).unwrap();
+            assert!(!report.is_error(), "the worker must still be able to inspect its receipt: {report:?}");
+            let state = &report.data.unwrap()["state"];
+            assert_eq!(state["receipt"]["ask_id"], ask);
+            assert!(state["envelope"]["exit_code"].is_null());
+            assert!(approval_ledger::ask::list_pending(kernel.kernel_db().lock().conn_for_ledger()).unwrap().is_empty());
+        }
+        assert!(matches!(f.jobs.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_shell_gate_preserves_the_original_build_receipt_on_revocation() {
+        for change in [ProjectPickup::Intact, ProjectPickup::Revoke] {
+            project_pickup_with_origin(change, true, approval_ledger::types::Origin::ShellGate).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn project_pickup_runs_the_approved_operation_once() {
+        for background in [false, true] {
+            project_approval_pickup(ProjectPickup::Intact, background).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn project_pickup_settles_revoked_build_without_launch() {
+        project_approval_pickup(ProjectPickup::Revoke, true).await;
+    }
+
+    #[tokio::test]
+    async fn project_pickup_refuses_changed_directory() {
+        project_approval_pickup(ProjectPickup::Move, false).await;
+    }
+
+    #[tokio::test]
+    async fn project_pickup_refuses_changed_named_variable() {
+        project_approval_pickup(ProjectPickup::ChangeEnv, true).await;
+    }
+
+    #[tokio::test]
+    async fn project_pickup_refuses_revoked_exec_capability() {
+        project_approval_pickup(ProjectPickup::LoseExec, false).await;
+    }
+
+    #[tokio::test]
+    async fn project_pickup_requires_recorded_project_admission() {
+        project_approval_pickup(ProjectPickup::LoseEvidence, true).await;
     }
 
     #[tokio::test]
@@ -12785,6 +13427,7 @@ mod tests {
         let (ro_approved, _ro_approved_req) = tokio::join!(
             crate::runtime::remote_run::run_approved(
                 &kernel, &ro_receipt, &submission, "cd ro-approved", None, true, mode, CancellationToken::new(),
+                ctx.inv.actor_id, None,
             ),
             respond_to_remote_shell_with(&mut jobs, |_| make_outcome("moved/ro-approved")),
         );
@@ -13992,7 +14635,10 @@ mod tests {
         db: Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
         allow: bool,
     ) -> String {
-        let db = db.lock();
+        answer_pending_ask_in(&db.lock(), allow)
+    }
+
+    fn answer_pending_ask_in(db: &crate::KernelDb, allow: bool) -> String {
         let conn = db.conn_for_ledger();
         let row = approval_ledger::ask::list_pending(conn)
             .unwrap()

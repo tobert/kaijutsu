@@ -20,6 +20,17 @@ enum Flavor {
     Claude,
 }
 
+struct FixtureArgs {
+    flavor: Flavor,
+    omit_tier: bool,
+    model_ack_mismatch: bool,
+    omit_model_option: bool,
+    effort_model_drift: Option<String>,
+    effort_notify_model: Option<String>,
+    effort_selector_id_switch: Option<String>,
+    foreign_config_model: Option<String>,
+}
+
 struct SharedControl {
     cancelled: AtomicBool,
     condvar: Condvar,
@@ -105,8 +116,16 @@ impl SharedControl {
 struct AgentState {
     flavor: Flavor,
     omit_tier: bool,
+    model_ack_mismatch: bool,
+    omit_model_option: bool,
+    effort_model_drift: Option<String>,
+    effort_notify_model: Option<String>,
+    effort_selector_id_switch: Option<String>,
+    foreign_config_model: Option<String>,
     session_id: String,
     model: String,
+    model_selector_id: String,
+    model_requests: Vec<String>,
     effort: String,
     mode: String,
     session_meta: Value,
@@ -114,15 +133,24 @@ struct AgentState {
 }
 
 impl AgentState {
-    fn new(flavor: Flavor, omit_tier: bool) -> Self {
+    fn new(args: FixtureArgs) -> Self {
+        let flavor = args.flavor;
         Self {
             flavor,
-            omit_tier,
+            omit_tier: args.omit_tier,
+            model_ack_mismatch: args.model_ack_mismatch,
+            omit_model_option: args.omit_model_option,
+            effort_model_drift: args.effort_model_drift,
+            effort_notify_model: args.effort_notify_model,
+            effort_selector_id_switch: args.effort_selector_id_switch,
+            foreign_config_model: args.foreign_config_model,
             session_id: "fixture-session-1".to_string(),
             model: match flavor {
                 Flavor::Agy => "gemini-3-pro".to_string(),
                 Flavor::Claude => "claude-sonnet".to_string(),
             },
+            model_selector_id: "model".to_string(),
+            model_requests: Vec::new(),
             effort: "medium".to_string(),
             mode: "default".to_string(),
             session_meta: Value::Null,
@@ -132,45 +160,54 @@ impl AgentState {
 
     fn config_options(&self) -> Value {
         match self.flavor {
-            Flavor::Agy => json!([
+            Flavor::Agy => {
+                let mut options = json!([
+                    {
+                        "id": self.model_selector_id,
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": self.model,
+                        "options": [
+                            { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                            { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                            { "value": "gemini-3-flash", "name": "Gemini 3 Flash" }
+                        ]
+                    },
+                    {
+                        "id": "thought_level",
+                        "name": "Thought Level",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": self.effort,
+                        "options": [
+                            { "value": "low", "name": "Low" },
+                            { "value": "medium", "name": "Medium" },
+                            { "value": "high", "name": "High" },
+                            { "value": "xhigh", "name": "Extra High" }
+                        ]
+                    },
+                    {
+                        "id": "mode",
+                        "name": "Mode",
+                        "category": "mode",
+                        "type": "select",
+                        "currentValue": self.mode,
+                        "options": [
+                            { "value": "default", "name": "Default" },
+                            { "value": "acceptEdits", "name": "Accept Edits" },
+                            { "value": "auto", "name": "Auto" },
+                            { "value": "plan", "name": "Plan" }
+                        ]
+                    }
+                ]);
+                if self.omit_model_option
+                    && let Some(items) = options.as_array_mut()
                 {
-                    "id": "model",
-                    "name": "Model",
-                    "category": "model",
-                    "type": "select",
-                    "currentValue": self.model,
-                    "options": [
-                        { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
-                        { "value": "gemini-3-flash", "name": "Gemini 3 Flash" }
-                    ]
-                },
-                {
-                    "id": "thought_level",
-                    "name": "Thought Level",
-                    "category": "thought_level",
-                    "type": "select",
-                    "currentValue": self.effort,
-                    "options": [
-                        { "value": "low", "name": "Low" },
-                        { "value": "medium", "name": "Medium" },
-                        { "value": "high", "name": "High" },
-                        { "value": "xhigh", "name": "Extra High" }
-                    ]
-                },
-                {
-                    "id": "mode",
-                    "name": "Mode",
-                    "category": "mode",
-                    "type": "select",
-                    "currentValue": self.mode,
-                    "options": [
-                        { "value": "default", "name": "Default" },
-                        { "value": "acceptEdits", "name": "Accept Edits" },
-                        { "value": "auto", "name": "Auto" },
-                        { "value": "plan", "name": "Plan" }
-                    ]
+                    items.retain(|option| option.get("id").and_then(Value::as_str) != Some("model"));
                 }
-            ]),
+                options
+            }
             Flavor::Claude => json!([
                 {
                     "id": "effort",
@@ -187,11 +224,24 @@ impl AgentState {
         }
     }
 
+    fn config_options_with_model(&self, model: &str) -> Value {
+        let mut options = self.config_options();
+        if let Some(items) = options.as_array_mut() {
+            for option in items {
+                if option.get("category").and_then(Value::as_str) == Some("model") {
+                    option["currentValue"] = json!(model);
+                }
+            }
+        }
+        options
+    }
+
     fn state_report(&self, prompt: &str) -> Value {
         json!({
             "flavor": match self.flavor { Flavor::Agy => "agy", Flavor::Claude => "claude" },
             "mode": self.mode,
             "model": self.model,
+            "model_requests": self.model_requests,
             "effort": self.effort,
             "meta": self.session_meta,
             "mcpServers": self.mcp_servers,
@@ -200,31 +250,52 @@ impl AgentState {
                 "GEMINI_API_KEY": std::env::var("GEMINI_API_KEY").ok(),
                 "GOOGLE_API_KEY": std::env::var("GOOGLE_API_KEY").ok(),
                 "ANTHROPIC_API_KEY": std::env::var("ANTHROPIC_API_KEY").ok(),
+            },
+            "identity_env": {
+                "KAIJUTSU_SIDECAR_CONTEXT": std::env::var("KAIJUTSU_SIDECAR_CONTEXT").ok(),
+                "KAIJUTSU_PARENT": std::env::var("KAIJUTSU_PARENT").ok(),
+                "KAIJUTSU_AGENT": std::env::var("KAIJUTSU_AGENT").ok(),
+                "KAIJUTSU_SESSION": std::env::var("KAIJUTSU_SESSION").ok(),
+                "KAIJUTSU_CHARACTER": std::env::var("KAIJUTSU_CHARACTER").ok(),
             }
         })
     }
 }
 
-fn parse_args() -> (Flavor, bool) {
-    let mut flavor = Flavor::Agy;
-    let mut omit_tier = false;
+fn parse_args() -> FixtureArgs {
+    let mut parsed = FixtureArgs {
+        flavor: Flavor::Agy,
+        omit_tier: false,
+        model_ack_mismatch: false,
+        omit_model_option: false,
+        effort_model_drift: None,
+        effort_notify_model: None,
+        effort_selector_id_switch: None,
+        foreign_config_model: None,
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--flavor" => {
                 if let Some(val) = args.next() {
-                    flavor = match val.as_str() {
+                    parsed.flavor = match val.as_str() {
                         "agy" => Flavor::Agy,
                         "claude" => Flavor::Claude,
                         other => panic!("unknown --flavor '{other}'"),
                     };
                 }
             }
-            "--omit-tier" => omit_tier = true,
+            "--omit-tier" => parsed.omit_tier = true,
+            "--model-ack-mismatch" => parsed.model_ack_mismatch = true,
+            "--omit-model-option" => parsed.omit_model_option = true,
+            "--effort-model-drift" => parsed.effort_model_drift = args.next(),
+            "--effort-notify-model" => parsed.effort_notify_model = args.next(),
+            "--effort-selector-id-switch" => parsed.effort_selector_id_switch = args.next(),
+            "--foreign-config-notify" => parsed.foreign_config_model = args.next(),
             _ => {}
         }
     }
-    (flavor, omit_tier)
+    parsed
 }
 
 fn prompt_text(params: &Value) -> String {
@@ -313,8 +384,31 @@ fn handle_request(
             let config_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
             let value = params.get("value").and_then(Value::as_str).unwrap_or("");
             match config_id {
-                "model" => state.model = value.to_string(),
-                "thought_level" | "effort" => state.effort = value.to_string(),
+                "model" => {
+                    state.model_requests.push(value.to_string());
+                    if !state.model_ack_mismatch {
+                        state.model = value.to_string();
+                    }
+                }
+                "thought_level" | "effort" => {
+                    state.effort = value.to_string();
+                    if let Some(model) = &state.effort_model_drift {
+                        state.model = model.clone();
+                    }
+                    if let Some(model) = state.effort_notify_model.clone() {
+                        let options = state.config_options_with_model(&model);
+                        ctrl.notify("session/update", json!({
+                            "sessionId": state.session_id,
+                            "update": {
+                                "sessionUpdate": "config_option_update",
+                                "configOptions": options,
+                            }
+                        }));
+                    }
+                    if let Some(selector) = state.effort_selector_id_switch.clone() {
+                        state.model_selector_id = selector;
+                    }
+                }
                 "mode" => state.mode = value.to_string(),
                 _ => {}
             }
@@ -329,6 +423,16 @@ fn handle_request(
             ctrl.reset_cancel();
             let prompt = prompt_text(params);
             let sid = state.session_id.clone();
+            if let Some(model) = state.foreign_config_model.clone() {
+                let options = state.config_options_with_model(&model);
+                ctrl.notify("session/update", json!({
+                    "sessionId": format!("{sid}-child"),
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": options,
+                    }
+                }));
+            }
 
             if prompt.contains("BLOCK_UNTIL_CANCEL") {
                 if prompt.contains("WITH_PERMISSION") {
@@ -504,13 +608,13 @@ fn handle_request(
 }
 
 fn main() {
-    let (flavor, omit_tier) = parse_args();
+    let args = parse_args();
     let ctrl = Arc::new(SharedControl::new());
     let (req_tx, req_rx): (Sender<Value>, Receiver<Value>) = channel();
 
     let worker_ctrl = Arc::clone(&ctrl);
     let worker = std::thread::spawn(move || {
-        let mut state = AgentState::new(flavor, omit_tier);
+        let mut state = AgentState::new(args);
         while let Ok(msg) = req_rx.recv() {
             let Some(id) = msg.get("id").cloned() else {
                 continue;

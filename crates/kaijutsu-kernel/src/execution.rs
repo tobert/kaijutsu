@@ -3,6 +3,7 @@
 //! `mcp::CallContext` the broker passes to every tool call.
 
 mod classify;
+pub(crate) mod commit;
 mod provider;
 pub use classify::{ProgramTarget, classify_bound_program, classify_planned};
 pub use provider::{Binding, ProviderCommand, ProviderInfo, ReconcileNotice, Registry, RemoteNodeHeartbeat, RunError};

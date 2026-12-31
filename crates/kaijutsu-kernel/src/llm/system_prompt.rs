@@ -56,6 +56,49 @@ pub(crate) fn supervisor_fact(
     Ok(supervisor)
 }
 
+/// The worker's project at turn start, without defaults or grant identifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectFact {
+    pub label: String,
+    pub status: &'static str,
+    pub access: &'static str,
+    pub profile: Option<&'static str>,
+    pub cwd: Option<String>,
+    pub rel_cwd: Option<String>,
+}
+
+/// A turn reads as its performer. A preview reads as its caller, even when
+/// that caller knows the exact id of another worker.
+pub(crate) fn project_fact(
+    db: &crate::kernel_db::KernelDb,
+    execution: &crate::execution::Registry,
+    target: ContextId,
+    viewer: Option<ContextId>,
+    actor: PrincipalId,
+) -> crate::kernel_db::KernelDbResult<Option<ProjectFact>> {
+    let project = match db.project_access(target) {
+        Ok(Some(project)) => project,
+        Ok(None) | Err(crate::kernel_db::KernelDbError::Validation(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if db.visible_workspace(project.workspace_id, viewer, actor)?.is_none() {
+        return Ok(None);
+    }
+    let label = db.get_workspace(project.workspace_id)?
+        .ok_or_else(|| crate::kernel_db::KernelDbError::Corrupt("missing project workspace".into()))?.label;
+    let pin = project.pinned_export.as_ref();
+    let live = pin.and_then(|pin| pin.online(execution));
+    let summary = crate::kj::workspace::ProjectSummary::new(&label, project.operations, pin, live.is_some());
+    let (cwd, rel_cwd) = match (live, db.execution_rel_cwd(target)?) {
+        (Some(info), Some(rel)) if rel.is_empty() => (Some(info.workspace_root), None),
+        (Some(info), Some(rel)) => (Some(format!("{}/{rel}", info.workspace_root.trim_end_matches('/'))), None),
+        (_, rel) => (None, rel),
+    };
+    Ok(Some(ProjectFact {
+        access: summary.access, status: summary.status, profile: summary.profile, label, cwd, rel_cwd,
+    }))
+}
+
 /// A bound instance named in `<loadable-tools>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadableInstance {
@@ -91,6 +134,7 @@ pub struct SituationalContext {
     /// The context this one answers to. Who reviews the performer's asks
     /// follows from it (`kj context info` prints the climb).
     pub supervisor: Option<SupervisorFact>,
+    pub project: Option<ProjectFact>,
     /// The instances to search with `kj tool search`, from
     /// `Kernel::loadable_tools`. Sorted: this text is in the cached prefix.
     pub loadable_tools: Vec<LoadableInstance>,
@@ -106,6 +150,7 @@ impl SituationalContext {
             && self.model.is_none()
             && self.performer.is_none()
             && self.supervisor.is_none()
+            && self.project.is_none()
             && self.loadable_tools.is_empty()
     }
 }
@@ -179,6 +224,17 @@ pub fn build_system_prompt(situational: &SituationalContext, rc_sections: &[Stri
             out.push_str(&format!(" context=\"{}\"", xml_escape(context)));
         }
         out.push_str(&format!(" character=\"{}\"/>\n", xml_escape(&supervisor.character)));
+    }
+
+    if let Some(project) = &situational.project {
+        out.push_str(&format!("  <project label=\"{}\" status=\"{}\" access=\"{}\"",
+            one_line(&project.label), one_line(project.status), one_line(project.access)));
+        for (name, value) in [("profile", project.profile), ("cwd", project.cwd.as_deref()), ("rel_cwd", project.rel_cwd.as_deref())] {
+            if let Some(value) = value {
+                out.push_str(&format!(" {name}=\"{}\"", one_line(value)));
+            }
+        }
+        out.push_str("/>\n");
     }
 
     if !situational.loadable_tools.is_empty() {
@@ -310,6 +366,7 @@ mod tests {
             model: Some("claude-haiku-4-5".to_string()),
             performer: None,
             supervisor: None,
+            project: None,
             loadable_tools: Vec::new(),
         };
         let out = build_system_prompt(&situational, &[]);
@@ -506,5 +563,118 @@ mod tests {
         assert!(out.contains("leading and trailing whitespace"));
         assert!(out.contains("second section"));
         assert!(!out.contains("\n\n\n\n"), "no triple-blank gaps; got:\n{out}");
+    }
+
+    #[tokio::test]
+    async fn project_reviewer_situation_names_label_location_access_and_profile() {
+        use crate::kj::test_helpers::{
+            caller_with_context, character_row, performer_caller, register_context, root_character, s, test_dispatcher,
+        };
+        use crate::kj::KjResult;
+
+        let d = test_dispatcher().await;
+        let root = root_character(&d);
+        let performer = PrincipalId::new();
+        let console = register_context(&d, Some("project-owner"), None, root);
+        let ctx = register_context(&d, Some("project-worker"), Some(console), performer);
+        let (info, jobs) = d.kernel().execution().register(
+            "prompt-fixture".into(),
+            kaijutsu_types::kaishd::Hello {
+                protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
+                provider: "prompt-fixture".into(),
+                workspace: "files".into(),
+                workspace_root: "/work/export".into(),
+                generation: "one".into(),
+                boot_id: [1u8; 16],
+                conn_seq: 1,
+                profile: kaijutsu_types::kaishd::Profile::Exec,
+                max_concurrent_ops: 4,
+                confinement_backend: "fixture".into(),
+                label: None,
+            },
+        ).await.unwrap();
+        {
+            let mut db = d.kernel_db().lock();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("coder".into()),
+                ..character_row(performer, "project-coder")
+            }).unwrap();
+            db.assign_test_review(console, Some(root), None).unwrap();
+            db.write_context_character(ctx, performer, Some(console), None).unwrap();
+            db.insert_execution_binding(ctx, &info.binding).unwrap();
+            db.set_execution_rel_cwd(ctx, "checkout").unwrap();
+            let project = kaijutsu_types::WorkspaceId::new();
+            db.insert_workspace(&crate::kernel_db::WorkspaceRow {
+                workspace_id: project,
+                label: "project-files".into(),
+                description: None,
+                created_at: 0,
+                created_by: root,
+                archived_at: None,
+            }).unwrap();
+            let grant_id = uuid::Uuid::new_v4();
+            let sql = db.conn_for_test_mut();
+            sql.execute(
+                "INSERT INTO workspace_projects
+                 (workspace_id, revision, fingerprint, export, generation, accepted_root, accepted_profile, start_rel_cwd, defaults_json)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, 'exec', 'checkout', '{\"MODE\":\"project-default\"}')",
+                rusqlite::params![
+                    project.as_bytes().as_slice(), &info.binding.fingerprint,
+                    &info.binding.workspace, &info.binding.generation, "/work/export",
+                ],
+            ).unwrap();
+            sql.execute(
+                "INSERT INTO workspace_project_use (workspace_id, lineage_root, performer, operations, grant_id)
+                 VALUES (?1, ?2, ?3, 1, ?4)",
+                rusqlite::params![
+                    project.as_bytes().as_slice(), root.as_bytes().as_slice(),
+                    performer.as_bytes().as_slice(), grant_id.as_bytes().as_slice(),
+                ],
+            ).unwrap();
+            sql.execute(
+                "INSERT INTO context_project
+                 (context_id, workspace_id, admitted_revision, admitted_grant_id, admitted_lineage_root, admitted_by, defaults_json)
+                 VALUES (?1, ?2, 1, ?3, ?4, ?4, '{\"MODE\":\"project-default\"}')",
+                rusqlite::params![
+                    ctx.as_bytes().as_slice(), project.as_bytes().as_slice(),
+                    grant_id.as_bytes().as_slice(), root.as_bytes().as_slice(),
+                ],
+            ).unwrap();
+        }
+        d.block_store().create_document(ctx, crate::DocKind::Conversation, None).unwrap();
+        let prompt = [s("context"), s("prompt")];
+        let situation_of = |result: KjResult| {
+            let KjResult::Ok { data: Some(data), .. } = &result else {
+                panic!("prompt carries data: {result:?}");
+            };
+            data["situation"].as_str().expect("situation string").to_owned()
+        };
+        let caller = performer_caller(&d, ctx);
+        let situation = situation_of(d.dispatch(&prompt, &caller).await);
+        assert!(situation.contains("<project"), "situation names the project: {situation}");
+        for needle in [
+            "label=\"project-files\"",
+            "status=\"available\"",
+            "access=\"read_only\"",
+            "profile=\"exec\"",
+            "/work/export/checkout",
+        ] {
+            assert!(situation.contains(needle), "situation missing {needle:?}:\n{situation}");
+        }
+        assert!(
+            !situation.to_lowercase().contains("writable"),
+            "read-only reviewer on Exec must not be told writable: {situation}"
+        );
+        assert!(!situation.contains("project-default"));
+        // Addressing the same context is not proof that the caller performs it.
+        let hidden = situation_of(d.dispatch(&prompt, &caller_with_context(ctx)).await);
+        assert!(!hidden.contains("<project") && !hidden.contains("/work/export"), "{hidden}");
+        drop(jobs);
+        let offline = situation_of(d.dispatch(&prompt, &caller).await);
+        assert!(offline.contains("status=\"unavailable\"") && offline.contains("rel_cwd=\"checkout\""), "{offline}");
+        assert!(!offline.contains("/work/export"), "{offline}");
+        d.kernel_db().lock().conn_for_test_mut().execute("DELETE FROM workspace_project_use", []).unwrap();
+        let revoked = situation_of(d.dispatch(&prompt, &caller).await);
+        assert!(!revoked.contains("<project") && !revoked.contains("project-files"), "{revoked}");
     }
 }

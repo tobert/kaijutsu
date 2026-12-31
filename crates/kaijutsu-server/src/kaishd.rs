@@ -12,9 +12,13 @@ use capnp::capability::Promise;
 use capnp::message::ReaderOptions;
 use capnp_rpc::{RpcSystem, rpc_twoparty_capnp, twoparty};
 use futures::AsyncReadExt;
-use kaijutsu_kernel::execution::{ProviderCommand, ProviderInfo};
+use kaijutsu_kernel::execution::{ProviderCommand, ProviderInfo, RunError};
 use kaijutsu_types::PrincipalId;
 use kaijutsu_types::kaishd::{
+    CommitEvidence, CommitFingerprint, CommitRequest, InspectCommitReply,
+    MAX_COMMIT_ADDED_BYTES, MAX_COMMIT_CWD_BYTES, MAX_COMMIT_EMAIL_BYTES, MAX_COMMIT_MESSAGE_BYTES,
+    MAX_COMMIT_REMOTES_BYTES,
+    MAX_OUTCOME_PAYLOAD_BYTES,
     FileEditMode, FileEditOutcome, FileEditReply, FileEditRequest, FileReadOutcome, FileReadReply,
     FileReadRequest, FileWriteOutcome, FileWriteReply, FileWriteRequest, Hello,
     KEEPALIVE_INTERVAL_SECS, KEEPALIVE_TIMEOUT_SECS, OpStatus, OpStatusState, Profile,
@@ -331,6 +335,62 @@ async fn run_provider_pump(
                             let _ = reply.send(res);
                         });
                     }
+                    ProviderCommand::InspectCommit { request, reply } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if !key_still_valid(&auth, &info.binding.fingerprint, principal).await {
+                            revoked = true;
+                            let _ = reply.send(Err(RunError::Unavailable("provider key was revoked".into())));
+                            break;
+                        }
+                        let provider = provider.clone();
+                        tokio::task::spawn_local(async move {
+                            if reply.is_closed() {
+                                return;
+                            }
+                            let mut call = provider.inspect_commit_request();
+                            write_commit_request(call.get().init_req(), &request);
+                            let result = tokio::time::timeout(Duration::from_secs(15), call.send().promise).await;
+                            let result = match result {
+                                Ok(Ok(response)) => response.get().and_then(|r| r.get_res()).and_then(read_inspect_commit_reply)
+                                    .map_err(|_| RunError::Unavailable("provider returned invalid guarded commit evidence".into())),
+                                Ok(Err(e)) if e.kind == capnp::ErrorKind::Unimplemented => Err(guarded_commit_unsupported()),
+                                Ok(Err(_)) => Err(RunError::Unavailable("guarded commit inspection failed on the provider".into())),
+                                Err(_) => Err(RunError::Unavailable("guarded commit inspection timed out".into())),
+                            };
+                            let _ = reply.send(result);
+                        });
+                    }
+                    ProviderCommand::RunGuardedCommit { request, expected_fingerprint, reply } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if !key_still_valid(&auth, &info.binding.fingerprint, principal).await {
+                            revoked = true;
+                            let _ = reply.send(Err(RunError::Unavailable("provider key was revoked; nothing ran".into())));
+                            break;
+                        }
+                        let provider = provider.clone();
+                        tokio::task::spawn_local(async move {
+                            if reply.is_closed() {
+                                return;
+                            }
+                            let mut call = provider.run_guarded_commit_request();
+                            let mut params = call.get();
+                            write_commit_request(params.reborrow().init_req(), &request);
+                            let mut fp = params.init_expected_fingerprint();
+                            fp.set_version(expected_fingerprint.version);
+                            fp.set_digest(&expected_fingerprint.digest);
+                            let result = match call.send().promise.await {
+                                Ok(response) => response.get().and_then(|r| r.get_res()).and_then(read_guarded_run_reply)
+                                    .map_err(|_| guarded_commit_stream_closed()),
+                                Err(e) if e.kind == capnp::ErrorKind::Unimplemented => Err(guarded_commit_unsupported()),
+                                Err(_) => Err(guarded_commit_stream_closed()),
+                            };
+                            let _ = reply.send(result);
+                        });
+                    }
                     ProviderCommand::QueryStatus { op_ids, reply } => {
                         let provider_clone = provider.clone();
                         tokio::task::spawn_local(async move {
@@ -564,8 +624,97 @@ fn write_run_kaish_request(
     builder.set_background(req.background);
 }
 
-fn read_reject(reader: kaishd_capnp::reject::Reader<'_>) -> capnp::Result<Reject> {
-    let reason = match reader.get_reason() {
+fn write_commit_request(mut builder: kaishd_capnp::commit_request::Builder<'_>, request: &CommitRequest) {
+    write_run_kaish_request(builder.reborrow().init_run(), &request.run);
+    let mut dirs = builder.reborrow().init_dirs(request.dirs.len() as u32);
+    for (i, dir) in request.dirs.iter().enumerate() {
+        dirs.set(i as u32, dir.as_str());
+    }
+    let mut messages = builder.init_messages(request.messages.len() as u32);
+    for (i, message) in request.messages.iter().enumerate() {
+        messages.set(i as u32, message.as_str());
+    }
+}
+
+fn guarded_commit_unsupported() -> RunError {
+    RunError::Unavailable("provider does not support guarded commits; upgrade the provider and send the command again".into())
+}
+
+fn guarded_commit_stream_closed() -> RunError {
+    RunError::StreamClosed("guarded commit reply unavailable; outcome unknown".into())
+}
+
+fn invalid_guarded_commit_reply() -> capnp::Error {
+    capnp::Error::failed("invalid or oversized guarded commit reply".into())
+}
+
+fn read_inspect_commit_reply(reader: kaishd_capnp::inspect_commit_reply::Reader<'_>) -> capnp::Result<InspectCommitReply> {
+    match reader.which()? {
+        kaishd_capnp::inspect_commit_reply::Inspected(evidence) => {
+            let r = evidence?;
+            let fingerprint = r.get_fingerprint()?;
+            let fingerprint = CommitFingerprint {
+                version: fingerprint.get_version(),
+                digest: fingerprint.get_digest()?.try_into().map_err(|_| invalid_guarded_commit_reply())?,
+            };
+            fingerprint.validate().map_err(|_| invalid_guarded_commit_reply())?;
+            let added = read_commit_text(r.get_added()?, MAX_COMMIT_ADDED_BYTES)?;
+            let message = read_commit_text(r.get_message()?, MAX_COMMIT_MESSAGE_BYTES)?;
+            let remotes = read_commit_text(r.get_remotes()?, MAX_COMMIT_REMOTES_BYTES)?;
+            let author_email = read_commit_text(r.get_author_email()?, MAX_COMMIT_EMAIL_BYTES)?;
+            let committer_email = read_commit_text(r.get_committer_email()?, MAX_COMMIT_EMAIL_BYTES)?;
+            let evidence = CommitEvidence {
+                fingerprint, added: added.into(), message: message.into(), remotes: remotes.into(),
+                author_email: author_email.into(), committer_email: committer_email.into(),
+            };
+            evidence.validate().map_err(|_| invalid_guarded_commit_reply())?;
+            Ok(InspectCommitReply::Inspected(evidence))
+        }
+        kaishd_capnp::inspect_commit_reply::Rejected(reject) if reader.has_rejected() => {
+            Ok(InspectCommitReply::Rejected(read_guarded_reject(reject?, true)))
+        }
+        _ => Err(invalid_guarded_commit_reply()),
+    }
+}
+
+fn read_commit_text(text: capnp::text::Reader<'_>, max: usize) -> capnp::Result<&str> {
+    if text.len() > max {
+        return Err(invalid_guarded_commit_reply());
+    }
+    let text = text.to_str().map_err(|_| invalid_guarded_commit_reply())?;
+    if text.contains('\0') {
+        return Err(invalid_guarded_commit_reply());
+    }
+    Ok(text)
+}
+
+fn read_guarded_run_reply(reader: kaishd_capnp::run_kaish_reply::Reader<'_>) -> capnp::Result<RunKaishReply> {
+    match reader.which()? {
+        kaishd_capnp::run_kaish_reply::Completed(outcome) if reader.has_completed() => {
+            let outcome = outcome?;
+            let payload = outcome.get_stdout()?.len() + outcome.get_stderr()?.len() + outcome.get_data_json()?.len();
+            if payload > MAX_OUTCOME_PAYLOAD_BYTES || outcome.get_termination().is_err() {
+                return Err(invalid_guarded_commit_reply());
+            }
+            read_commit_text(outcome.get_cwd()?, MAX_COMMIT_CWD_BYTES)?;
+            read_commit_text(outcome.get_content_type()?, 1024)?;
+            read_commit_text(outcome.get_source_head()?, 128)?;
+            Ok(RunKaishReply::Completed(read_outcome(outcome)?))
+        }
+        kaishd_capnp::run_kaish_reply::Rejected(reject) if reader.has_rejected() => {
+            Ok(RunKaishReply::Rejected(read_guarded_reject(reject?, false)))
+        }
+        _ => Err(invalid_guarded_commit_reply()),
+    }
+}
+
+fn read_guarded_reject(reader: kaishd_capnp::reject::Reader<'_>, inspection: bool) -> Reject {
+    let reason = read_reject_reason(reader);
+    Reject { reason, message: reason.guarded_commit_message(inspection).into() }
+}
+
+fn read_reject_reason(reader: kaishd_capnp::reject::Reader<'_>) -> RejectReason {
+    match reader.get_reason() {
         Ok(kaishd_capnp::RejectReason::Busy) => RejectReason::Busy,
         Ok(kaishd_capnp::RejectReason::PolicyDenied) => RejectReason::PolicyDenied,
         Ok(kaishd_capnp::RejectReason::WorkspaceMismatch) => RejectReason::WorkspaceMismatch,
@@ -574,9 +723,12 @@ fn read_reject(reader: kaishd_capnp::reject::Reader<'_>) -> capnp::Result<Reject
         Ok(kaishd_capnp::RejectReason::StaleAnchor) => RejectReason::StaleAnchor,
         // Forward-compat fallback for newer enum variants.
         Err(capnp::NotInSchema(_)) => RejectReason::PolicyDenied,
-    };
+    }
+}
+
+fn read_reject(reader: kaishd_capnp::reject::Reader<'_>) -> capnp::Result<Reject> {
     Ok(Reject {
-        reason,
+        reason: read_reject_reason(reader),
         message: reader.get_message()?.to_str()?.to_string(),
     })
 }

@@ -42,8 +42,8 @@ pub const NO_PERFORMER: &str = "-";
 
 /// Where one context's transcript view sits over its blocks (one per [`ContextView`]).
 ///
-/// `None` follows the live tail; `Some` is scrolled / copy mode (anchored by
-/// block and line so upstream streaming does not move what the reader is viewing).
+/// `None` follows the live tail; `Some` holds an anchor by block and line,
+/// with either compose or copy-mode focus.
 #[derive(Default)]
 pub struct TranscriptView {
     /// Where the reader is, while they are off the tail.
@@ -617,13 +617,13 @@ impl App {
     /// context already on screen is a no-op, so `Ctrl+A Ctrl+A` never
     /// collapses onto itself.
     ///
-    /// The transcript is not touched: each context carries its own
-    /// ([`ContextView::transcript`]), so a context left scrolled comes back
-    /// scrolled and one at its tail comes back at its tail.
+    /// Each context keeps its transcript position. A held view comes back
+    /// in copy mode because switching reloads the draft in Normal mode.
     pub fn switch_to(&mut self, id: ContextId) {
         if self.current == Some(id) {
             return;
         }
+        self.focus_transcript_copy();
         // The surface belongs to the context it was opened in: it stays
         // there, and the target shows whatever it was left in.
         let leaving = std::mem::take(&mut self.screen);
@@ -667,6 +667,24 @@ impl App {
 
     pub fn scrolled_mut(&mut self) -> Option<&mut crate::copy::Scrolled> {
         self.transcript_mut().and_then(|t| t.scrolled.as_mut())
+    }
+
+    /// While anchored, the draft owns input only during an active edit or its command bar.
+    pub(crate) fn scroll_focus(&self) -> Option<crate::copy::Focus> {
+        use crate::copy::Focus;
+        let view = self.scrolled()?;
+        if view.focus == Focus::Compose && (self.compose.is_inserting() || self.compose.command_line().is_some()) {
+            Some(Focus::Compose)
+        } else {
+            Some(Focus::Copy)
+        }
+    }
+
+    /// Give copy mode the existing anchor. Returns false at the live tail.
+    pub(crate) fn focus_transcript_copy(&mut self) -> bool {
+        let Some(view) = self.scrolled_mut() else { return false };
+        view.focus = crate::copy::Focus::Copy;
+        true
     }
 
     /// Whether the transcript on screen is on its live tail. A context with

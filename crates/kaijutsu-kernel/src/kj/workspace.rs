@@ -1,17 +1,50 @@
-//! Workspace subcommands: list, show, create, add, bind, remove.
+//! Project and legacy path workspace commands.
 
-use clap::{Parser, Subcommand};
+use std::collections::BTreeMap;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use kaijutsu_types::WorkspaceId;
 
-use crate::kernel_db::{WorkspacePathRow, WorkspaceRow};
+use crate::kernel_db::{PinnedProjectExport, VisibleWorkspace, WorkspacePathRow, WorkspaceRow};
 
 use super::{KjCaller, KjDispatcher, KjResult};
+
+/// Shared by discovery and context info. The grant describes the performer;
+/// the profile describes the export, even when it is offline.
+#[derive(serde::Serialize)]
+pub(crate) struct ProjectSummary<'a> {
+    pub label: &'a str,
+    pub access: &'static str,
+    pub status: &'static str,
+    pub profile: Option<&'static str>,
+}
+
+impl<'a> ProjectSummary<'a> {
+    pub(crate) fn new(label: &'a str, operations: u8, pin: Option<&PinnedProjectExport>, online: bool) -> Self {
+        let profile = pin.map(|p| p.accepted_profile.as_str());
+        let status = match (profile, online) {
+            (None, _) => "board_only",
+            (_, true) => "available",
+            _ => "unavailable",
+        };
+        let access = match (operations, profile) {
+            (7, Some("exec")) => "writable",
+            (1, Some(_)) => "read_only",
+            _ => "member",
+        };
+        Self { label, status, access, profile }
+    }
+
+    pub(super) fn line(&self) -> String {
+        format!("Project: {} ({}, {})", self.label, self.access, self.status)
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
     name = "workspace",
     visible_alias = "ws",
-    about = "Workspace management — group filesystem paths for mounting into contexts",
+    about = "Discover projects and manage project grants or legacy path workspaces",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -22,10 +55,10 @@ pub(crate) struct WorkspaceArgs {
 
 #[derive(Subcommand, Debug)]
 enum WorkspaceCommand {
-    /// List all workspaces.
+    /// List visible projects and legacy path workspaces.
     #[command(alias = "ls")]
     List,
-    /// Show a workspace's description and paths.
+    /// Show your project access and provider status, or a legacy workspace's paths.
     Show {
         /// Workspace label
         label: String,
@@ -65,10 +98,79 @@ enum WorkspaceCommand {
         /// Workspace label
         label: String,
     },
+    /// Create a new project without grants or local paths (operator only).
+    Project {
+        /// New project label
+        label: String,
+        /// Connected provider fingerprint or unique label; omit for a board-only project
+        #[arg(long, requires = "export")]
+        execution: Option<String>,
+        /// Provider export name
+        #[arg(long, requires = "execution")]
+        export: Option<String>,
+        /// Starting directory relative to the export (default: export root)
+        #[arg(long, requires = "execution")]
+        dir: Option<String>,
+        /// Nonsecret default KEY=VALUE (repeatable)
+        #[arg(long, value_name = "KEY=VALUE")]
+        env: Vec<String>,
+    },
+    /// Grant project use or permission to place a worker (operator only).
+    Grant {
+        /// Project label
+        label: String,
+        #[command(flatten)]
+        subject: ProjectGrantSubject,
+        /// Project access: member (no file access), read (no writes or native programs), or build (requires an exec export)
+        #[arg(long, value_enum, requires = "use_performer", required_unless_present = "place")]
+        access: Option<ProjectGrantAccess>,
+    },
+    /// Revoke project use or placement permission (operator only).
+    Revoke {
+        /// Project label
+        label: String,
+        #[command(flatten)]
+        subject: ProjectGrantSubject,
+    },
+    /// List connected provider exports (operator only).
+    Exports,
+}
+
+#[derive(Args, Debug)]
+struct ProjectGrantSubject {
+    /// Live lineage root character name
+    #[arg(long)]
+    root: String,
+    /// Live character permitted to use the project
+    #[arg(long = "use", value_name = "PERFORMER", required_unless_present = "place", conflicts_with = "place")]
+    use_performer: Option<String>,
+    /// Live character permitted to place the named worker
+    #[arg(long, value_name = "PLACER", requires = "worker")]
+    place: Option<String>,
+    /// Live character the placer may place
+    #[arg(long, requires = "place")]
+    worker: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ProjectGrantAccess {
+    Member,
+    Read,
+    Build,
+}
+
+impl ProjectGrantAccess {
+    fn operations(self) -> u8 {
+        match self {
+            Self::Member => 0,
+            Self::Read => 1,
+            Self::Build => 7,
+        }
+    }
 }
 
 impl KjDispatcher {
-    pub(crate) fn dispatch_workspace(&self, argv: &[String], caller: &KjCaller) -> KjResult {
+    pub(crate) async fn dispatch_workspace(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         let parsed = match super::parse_or_help::<WorkspaceArgs>("workspace", argv) {
             Ok(parsed) => parsed,
             Err(answer) => return answer,
@@ -81,6 +183,10 @@ impl KjDispatcher {
                 | WorkspaceCommand::Add { .. }
                 | WorkspaceCommand::Bind { .. }
                 | WorkspaceCommand::Remove { .. }
+                | WorkspaceCommand::Project { .. }
+                | WorkspaceCommand::Grant { .. }
+                | WorkspaceCommand::Revoke { .. }
+                | WorkspaceCommand::Exports
         ) && let Err(denied) =
             self.require_cap(caller, crate::mcp::Capability::Operator, "workspace")
         {
@@ -88,8 +194,8 @@ impl KjDispatcher {
         }
 
         match parsed.command {
-            WorkspaceCommand::List => self.workspace_list(),
-            WorkspaceCommand::Show { label } => self.workspace_show(&label),
+            WorkspaceCommand::List => self.workspace_list(caller),
+            WorkspaceCommand::Show { label } => self.workspace_show(&label, caller),
             WorkspaceCommand::Create { label, desc, path } => {
                 self.workspace_create(&label, desc, &path, caller)
             }
@@ -102,12 +208,139 @@ impl KjDispatcher {
                 self.workspace_bind(&label, context.as_deref(), caller)
             }
             WorkspaceCommand::Remove { label } => self.workspace_remove(&label),
+            WorkspaceCommand::Project { label, execution, export, dir, env } => {
+                match self.workspace_project(&label, execution.zip(export), dir.as_deref(), &env, caller).await {
+                    Ok(()) => KjResult::ok(format!("created project {label:?}")),
+                    Err(e) => KjResult::Err(format!("kj workspace project: {e}")),
+                }
+            }
+            WorkspaceCommand::Grant { label, subject, access } => self.workspace_project_grant(&label, subject, access, true, caller),
+            WorkspaceCommand::Revoke { label, subject } => self.workspace_project_grant(&label, subject, None, false, caller),
+            WorkspaceCommand::Exports => self.workspace_exports(),
         }
     }
 
-    fn workspace_list(&self) -> KjResult {
+    async fn workspace_project(
+        &self,
+        label: &str,
+        provider_export: Option<(String, String)>,
+        dir: Option<&str>,
+        env: &[String],
+        caller: &KjCaller,
+    ) -> Result<(), String> {
+        let mut defaults = BTreeMap::new();
+        for entry in env {
+            let (key, value) = entry.split_once('=')
+                .ok_or("expected KEY=VALUE for a project default")?;
+            if defaults.insert(key.to_string(), value.to_string()).is_some() {
+                return Err(format!("duplicate project default {key:?}"));
+            }
+        }
+        let registry = self.kernel().execution();
+        let cwd = dir.unwrap_or_default();
+        let pin = if let Some((provider, export)) = provider_export {
+            let binding = registry.resolve(&provider, &export)
+                .map_err(|e| format!("cannot resolve export {export:?} on provider {provider:?}: {e}"))?;
+            let info = registry.info_for_binding(&binding)
+                .ok_or_else(|| format!("export {export:?} is no longer available"))?;
+            registry.validate_project_cwd(&binding, &info.workspace_root, info.profile, cwd).await?;
+            Some(crate::kernel_db::PinnedProjectExport {
+                fingerprint: binding.fingerprint,
+                export: binding.workspace,
+                generation: binding.generation,
+                accepted_root: info.workspace_root,
+                accepted_profile: info.profile,
+            })
+        } else {
+            None
+        };
+        let row = WorkspaceRow {
+            workspace_id: WorkspaceId::new(), label: label.into(), description: None,
+            created_at: kaijutsu_types::now_millis() as i64, created_by: caller.inv.principal_id,
+            archived_at: None,
+        };
         let db = self.kernel_db().lock();
-        match db.list_workspaces() {
+        self.require_project_operator(&db, caller)?;
+        if let Some(pin) = &pin
+            && pin.online(registry).is_none()
+        {
+            return Err(format!("export {:?} changed or disconnected during validation", pin.export));
+        }
+        db.create_workspace_project(&row, pin.as_ref(), cwd, &defaults).map_err(|e| e.to_string())
+    }
+
+    // Repeat the holder and effective loadout checks under the write lock. Do
+    // not call require_cap here: it takes that lock itself.
+    fn require_project_operator(&self, db: &crate::kernel_db::KernelDb, caller: &KjCaller) -> Result<(), String> {
+        if caller.privileged {
+            return Ok(());
+        }
+        let denied = || "this operation requires the 'operator' capability in a live context the caller performs or owns".to_string();
+        let ctx = caller.inv.context_id.ok_or_else(denied)?;
+        let row = db.get_context(ctx).map_err(|e| e.to_string())?
+            .filter(|row| row.context_state == kaijutsu_types::ContextState::Live && !row.is_archived())
+            .ok_or_else(denied)?;
+        let holds = row.performer == Some(caller.inv.actor_id)
+            || (self.kernel().session_acts_as_owner(caller.inv.session_id)
+                && db.live_lineage_root(ctx).map_err(|e| e.to_string())? == Some(caller.inv.principal_id));
+        if !holds || !db.get_context_binding(ctx).map_err(|e| e.to_string())?
+            .is_some_and(|b| b.allows(&crate::mcp::Capability::Operator))
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    fn workspace_project_grant(
+        &self, label: &str, subject: ProjectGrantSubject, access: Option<ProjectGrantAccess>, grant: bool, caller: &KjCaller,
+    ) -> KjResult {
+        let verb = if grant { "grant" } else { "revoke" };
+        let db = self.kernel_db().lock();
+        if let Err(e) = self.require_project_operator(&db, caller) {
+            return KjResult::Err(format!("kj workspace {verb}: {e}"));
+        }
+        let root = &subject.root;
+        let change = match (subject.use_performer, subject.place, subject.worker, access) {
+            (Some(performer), None, None, Some(access)) if grant => {
+                db.change_workspace_project_use(label, root, &performer, Some(access.operations()))
+            }
+            (Some(performer), None, None, None) if !grant => db.change_workspace_project_use(label, root, &performer, None),
+            (None, Some(placer), Some(worker), None) => db.change_workspace_project_placement(label, root, &placer, &worker, grant),
+            _ => return KjResult::Err(format!("kj workspace {verb}: select either project use or placement")),
+        };
+        match change {
+            Ok(()) => KjResult::ok(format!("project {verb} applied to {label:?}")),
+            Err(e) => KjResult::Err(format!("kj workspace {verb}: {e}")),
+        }
+    }
+
+    fn workspace_exports(&self) -> KjResult {
+        let registry = self.kernel().execution();
+        let exports: Vec<_> = registry.snapshot_heartbeats().into_iter()
+            .filter_map(|node| registry.info_for(&node.provider, &node.workspace)).collect();
+        if exports.is_empty() {
+            return KjResult::ok("(no connected exports)");
+        }
+        let lines: Vec<_> = exports.into_iter().map(|info| format!(
+            "Export {} — provider {} ({}), generation {}, profile {}, root {}",
+            info.binding.workspace, info.label.as_deref().unwrap_or("no label"), info.binding.fingerprint,
+            info.binding.generation, info.profile.as_str(), info.workspace_root,
+        )).collect();
+        KjResult::ok(lines.join("\n"))
+    }
+
+    fn workspace_list(&self, caller: &KjCaller) -> KjResult {
+        let db = self.kernel_db().lock();
+        let visible = db.list_workspaces().and_then(|rows| {
+            let mut visible = Vec::new();
+            for row in rows {
+                if db.visible_workspace(row.workspace_id, caller.inv.context_id, caller.inv.actor_id)?.is_some() {
+                    visible.push(row);
+                }
+            }
+            Ok(visible)
+        });
+        match visible {
             Ok(workspaces) => {
                 // Workspace labels are the resolver key (`get_workspace_by_label`)
                 // and are required by the schema, so labels are the canonical
@@ -138,10 +371,26 @@ impl KjDispatcher {
         }
     }
 
-    fn workspace_show(&self, label: &str) -> KjResult {
+    fn workspace_show(&self, label: &str, caller: &KjCaller) -> KjResult {
         let db = self.kernel_db().lock();
-        match db.get_workspace_by_label(label) {
-            Ok(Some(w)) => {
+        let visible = db.get_workspace_by_label(label).and_then(|row| {
+            let Some(row) = row else { return Ok(None) };
+            Ok(db.visible_workspace(row.workspace_id, caller.inv.context_id, caller.inv.actor_id)?.map(|view| (row, view)))
+        });
+        match visible {
+            Ok(Some((w, VisibleWorkspace::Project { operations, pin }))) => {
+                let online = pin.as_ref().and_then(|pin| pin.online(self.kernel().execution())).is_some();
+                let project = ProjectSummary::new(&w.label, operations, pin.as_ref(), online);
+                let mut lines = vec![project.line()];
+                if let Some(profile) = project.profile {
+                    lines.push(format!("Profile: {profile}"));
+                }
+                if let Some(desc) = &w.description {
+                    lines.push(format!("Description: {desc}"));
+                }
+                KjResult::ok_with_data(lines.join("\n"), serde_json::json!({"project": project}))
+            }
+            Ok(Some((w, VisibleWorkspace::Paths))) => {
                 let mut lines = vec![format!("Workspace: {}", w.label)];
                 if let Some(desc) = &w.description {
                     lines.push(format!("Description: {desc}"));
@@ -330,8 +579,9 @@ impl Classify for WorkspaceArgs {
 impl Classify for WorkspaceCommand {
     fn effect(&self) -> Effect {
         match self {
-            Self::List | Self::Show { .. } => Effect::Read,
-            Self::Create { .. } | Self::Add { .. } | Self::Bind { .. } => Effect::Write,
+            Self::List | Self::Show { .. } | Self::Exports => Effect::Read,
+            Self::Create { .. } | Self::Add { .. } | Self::Bind { .. }
+                | Self::Project { .. } | Self::Grant { .. } | Self::Revoke { .. } => Effect::Write,
             Self::Remove { .. } => Effect::Destroy,
         }
     }
@@ -377,6 +627,56 @@ mod tests {
                 assert!(labels.contains(&"beta-ws"), "got: {labels:?}");
             }
             other => panic!("expected Ok with data, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn project_visibility_follows_the_live_actor_and_grant() {
+        let d = test_dispatcher().await;
+        let member = PrincipalId::new();
+        let seat = register_rooted_context(&d, Some("member"), member);
+        let caller = performer_caller(&d, seat);
+        let other_seat = register_rooted_context(&d, Some("outsider"), PrincipalId::new());
+        let outsider = performer_caller(&d, other_seat);
+        {
+            let mut db = d.kernel_db().lock();
+            let root = db.lineage_root(seat).unwrap();
+            let sql = db.conn_for_test_mut();
+            sql.execute_batch(
+                "INSERT INTO workspaces (workspace_id, label, description, created_by)
+                 VALUES (randomblob(16), 'private-demo', 'private details', randomblob(16));
+                 INSERT INTO workspace_projects (workspace_id, revision)
+                 SELECT workspace_id, 1 FROM workspaces WHERE label = 'private-demo';",
+            ).unwrap();
+            sql.execute(
+                "INSERT INTO workspace_project_use (workspace_id, lineage_root, performer, operations, grant_id)
+                 SELECT workspace_id, ?1, ?2, 0, randomblob(16) FROM workspace_projects",
+                rusqlite::params![root.as_bytes().as_slice(), member.as_bytes().as_slice()],
+            ).unwrap();
+        }
+        let list = [s("workspace"), s("list")];
+        let show = [s("workspace"), s("show"), s("private-demo")];
+        let before = d.dispatch(&list, &caller).await;
+        assert!(before.message().contains("private-demo"));
+        let detail = d.dispatch(&show, &caller).await;
+        assert!(detail.message().contains("private details") && detail.message().contains("board_only"), "{detail:?}");
+        let crate::kj::KjResult::Ok { data: Some(detail), .. } = detail else { panic!("no project details") };
+        assert_eq!(detail["project"], serde_json::json!({
+            "label": "private-demo", "status": "board_only", "access": "member", "profile": null,
+        }));
+        for who in [&outsider, &caller] {
+            if who.inv.actor_id == member {
+                d.kernel_db().lock().conn_for_test_mut().execute("DELETE FROM workspace_project_use", []).unwrap();
+            }
+            let result = d.dispatch(&list, who).await;
+            assert!(result.is_ok(), "{}", result.message());
+            assert!(result.message().contains("__default"));
+            assert!(!result.message().contains("private"), "{}", result.message());
+            let crate::kj::KjResult::Ok { data: Some(labels), .. } = result else { panic!("no label array") };
+            assert!(!labels.to_string().contains("private-demo"));
+            let hidden = d.dispatch(&show, who).await;
+            assert!(!hidden.is_ok());
+            assert_eq!(hidden.message(), "kj workspace show: 'private-demo' not found");
         }
     }
 
@@ -520,6 +820,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_cannot_be_used_as_a_legacy_path_filter() {
+        let d = test_dispatcher().await;
+        let seat = register_context(&d, Some("operator"), None, PrincipalId::new());
+        let caller = performer_caller(&d, seat);
+        let created = d.dispatch(&[s("workspace"), s("create"), s("demo")], &caller).await;
+        assert!(created.is_ok(), "{}", created.message());
+        d.kernel_db().lock().conn_for_test_mut().execute(
+            "INSERT INTO workspace_projects (workspace_id, revision)
+             SELECT workspace_id, 1 FROM workspaces WHERE label = 'demo'", [],
+        ).unwrap();
+        let add = d.dispatch(&[s("workspace"), s("add"), s("demo"), s("/work/decoy")], &caller).await;
+        let bind = d.dispatch(&[s("workspace"), s("bind"), s("demo")], &caller).await;
+        assert!(!add.is_ok() && !bind.is_ok(), "add: {add:?}; bind: {bind:?}");
+        let db = d.kernel_db().lock();
+        let project = db.get_workspace_by_label("demo").unwrap().unwrap();
+        assert!(db.list_workspace_paths(project.workspace_id).unwrap().is_empty());
+        assert!(db.context_workspace_paths(seat).unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn workspace_remove_requires_latch() {
         let d = test_dispatcher().await;
         let c = test_caller();
@@ -553,6 +873,138 @@ mod tests {
             "msg: {}",
             result.message()
         );
+    }
+
+    async fn project_command(d: &crate::kj::KjDispatcher, caller: &crate::kj::KjCaller, args: &[&str]) -> crate::kj::KjResult {
+        let argv: Vec<_> = std::iter::once("workspace").chain(args.iter().copied()).map(s).collect();
+        d.dispatch(&argv, caller).await
+    }
+
+    #[tokio::test]
+    async fn operator_project_creates_board_only_and_manages_separate_grants() {
+        let d = test_dispatcher().await;
+        let seat = register_rooted_context(&d, Some("operator-seat"), PrincipalId::new());
+        let mut caller = performer_caller(&d, seat);
+        caller.confirmed = true;
+        {
+            let db = d.kernel_db().lock();
+            for (name, root) in [("project-owner", true), ("project-lead", false), ("project-worker", false)] {
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    root, ..character_row(PrincipalId::new(), name)
+                }).unwrap();
+            }
+        }
+        let created = project_command(&d, &caller, &["project", "demo", "--env", "MODE=review=one"]).await;
+        assert!(created.is_ok(), "{created:?}");
+        {
+            let mut db = d.kernel_db().lock();
+            let ws = db.get_workspace_by_label("demo").unwrap().unwrap();
+            assert!(db.list_workspace_paths(ws.workspace_id).unwrap().is_empty());
+            assert!(db.project_access(seat).unwrap().is_none(), "creation must not enroll the caller");
+            let sql = db.conn_for_test_mut();
+            let (revision, fingerprint, cwd, defaults): (i64, Option<String>, String, String) = sql.query_row(
+                "SELECT revision, fingerprint, start_rel_cwd, defaults_json FROM workspace_projects WHERE workspace_id = ?1",
+                [ws.workspace_id.as_bytes().as_slice()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+            assert_eq!((revision, fingerprint, cwd.as_str()), (1, None, ""));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&defaults).unwrap(), serde_json::json!({"MODE": "review=one"}));
+        }
+        let counts = || {
+            d.kernel_db().lock().conn_for_test_mut().query_row(
+                "SELECT (SELECT count(*) FROM workspace_project_use), (SELECT count(*) FROM workspace_project_place)",
+                [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            ).unwrap()
+        };
+        assert_eq!(counts(), (0, 0));
+        for args in [
+            ["grant", "demo", "--root", "project-lead", "--use", "project-worker", "--access", "member"],
+            ["grant", "demo", "--root", "project-owner", "--use", "project-worker", "--access", "read"],
+            ["grant", "demo", "--root", "project-owner", "--use", "project-worker", "--access", "build"],
+        ] {
+            let refused = project_command(&d, &caller, &args).await;
+            assert!(!refused.is_ok(), "{args:?}: {refused:?}");
+        }
+        assert_eq!(counts(), (0, 0));
+        let place = project_command(&d, &caller, &["grant", "demo", "--root", "project-owner", "--place", "project-lead", "--worker", "project-worker"]).await;
+        assert!(place.is_ok(), "{place:?}");
+        assert_eq!(counts(), (0, 1), "placement must not grant use");
+        let member = project_command(&d, &caller, &["grant", "demo", "--root", "project-owner", "--use", "project-worker", "--access", "member"]).await;
+        assert!(member.is_ok(), "{member:?}");
+        assert_eq!(counts(), (1, 1));
+        let revoke = project_command(&d, &caller, &["revoke", "demo", "--root", "project-owner", "--use", "project-worker"]).await;
+        assert!(revoke.is_ok(), "{revoke:?}");
+        assert_eq!(counts(), (0, 1), "revoking use must keep the separate placement grant");
+        let revoke = project_command(&d, &caller, &["revoke", "demo", "--root", "project-owner", "--place", "project-lead", "--worker", "project-worker"]).await;
+        assert!(revoke.is_ok(), "{revoke:?}");
+        assert_eq!(counts(), (0, 0));
+        let exports = project_command(&d, &caller, &["exports"]).await;
+        assert!(exports.is_ok(), "{exports:?}");
+    }
+
+    #[tokio::test]
+    async fn project_operator_commands_refuse_a_caller_without_operator() {
+        let d = test_dispatcher().await;
+        let seat = register_rooted_context(&d, Some("review-seat"), PrincipalId::new());
+        let caller = performer_caller(&d, seat);
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::House);
+        d.kernel_db().lock().upsert_context_binding(seat, &binding).unwrap();
+        for args in [
+            &["project", "demo"][..],
+            &["grant", "demo", "--root", "project-owner", "--use", "project-worker", "--access", "member"],
+            &["revoke", "demo", "--root", "project-owner", "--use", "project-worker"],
+            &["exports"],
+        ] {
+            let result = project_command(&d, &caller, args).await;
+            assert!(!result.is_ok() && !result.is_latch() && result.message().contains("'operator' capability"), "{args:?}: {result:?}");
+        }
+        assert!(d.kernel_db().lock().get_workspace_by_label("demo").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn project_configuration_refuses_reserved_defaults_and_existing_labels() {
+        let d = test_dispatcher().await;
+        let seat = register_rooted_context(&d, Some("operator-seat"), PrincipalId::new());
+        let caller = performer_caller(&d, seat);
+        for value in ["HOME=/work/other", "KJ_TURN=fixture", "SSH_AUTH_SOCK=/work/fixture.sock", "missing-value"] {
+            let result = project_command(&d, &caller, &["project", "bad-default", "--env", value]).await;
+            let diagnostic = value.split_once('=').map_or("KEY=VALUE", |(key, _)| key);
+            assert!(!result.is_ok() && result.message().contains(diagnostic), "{value:?}: {result:?}");
+            assert!(d.kernel_db().lock().get_workspace_by_label("bad-default").unwrap().is_none());
+        }
+        let legacy = project_command(&d, &caller, &["create", "legacy", "--path", "/work/legacy"]).await;
+        assert!(legacy.is_ok(), "{legacy:?}");
+        let created = project_command(&d, &caller, &["project", "demo"]).await;
+        assert!(created.is_ok(), "{created:?}");
+        for label in ["__default", "legacy", "demo"] {
+            let result = project_command(&d, &caller, &["project", label, "--env", "MODE=changed"]).await;
+            assert!(!result.is_ok(), "must not adopt or overwrite {label}: {result:?}");
+        }
+        let mut db = d.kernel_db().lock();
+        let legacy = db.get_workspace_by_label("legacy").unwrap().unwrap();
+        assert_eq!(db.list_workspace_paths(legacy.workspace_id).unwrap()[0].path, "/work/legacy");
+        let stored: Vec<(String, String)> = db.conn_for_test_mut().prepare(
+            "SELECT label, defaults_json FROM workspaces JOIN workspace_projects USING (workspace_id)",
+        ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(stored, vec![("demo".into(), "{}".into())]);
+    }
+
+    #[tokio::test]
+    async fn project_workspace_help_emits_operator_commands_and_flags() {
+        let d = test_dispatcher().await;
+        let caller = test_caller();
+        for (args, needles) in [
+            (&["--help"][..], &["project", "grant", "revoke", "exports", "visible projects", "provider status"][..]),
+            (&["project", "--help"][..], &["--execution", "--export", "--dir", "--env"][..]),
+            (&["grant", "--help"][..], &["--root", "--use", "--access", "member", "read", "build", "--place", "--worker"][..]),
+            (&["revoke", "--help"][..], &["--root", "--use", "--place", "--worker"][..]),
+        ] {
+            let result = project_command(&d, &caller, args).await;
+            assert!(result.is_ok(), "{args:?}: {result:?}");
+            for needle in needles {
+                assert!(result.message().contains(*needle), "{args:?}: missing {needle:?}: {}", result.message());
+            }
+        }
     }
 
     /// A caller who may not remove is told so, and is not asked to confirm.

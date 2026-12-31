@@ -197,9 +197,23 @@ struct Ingress {
     interrupt: Arc<ContextInterruptState>,
     /// Undelivered input, oldest first. Each keeps its own wake.
     pending: Vec<LiveInput>,
+    /// A level for waits on this turn, not another queue or a delivery receipt.
+    pending_submit: Option<tokio::sync::watch::Sender<bool>>,
     /// Blocks carried by an inference that completed. Delivery reads the
     /// log, so input can reach the model before it is offered.
     delivered: std::collections::HashSet<BlockId>,
+}
+
+impl Ingress {
+    fn can_wake_wait(&self) -> bool {
+        !self.yielded && !self.interrupt.signoff_requested()
+            && !self.interrupt.cancel.is_cancelled()
+            && !self.interrupt.stop_after_turn.load(Ordering::Relaxed)
+    }
+
+    fn has_pending_submit(&self) -> bool {
+        self.pending.iter().any(|input| matches!(input.wake, Wake::Submit { .. }))
+    }
 }
 
 /// Owns one admitted turn's liveness and interrupt registration.
@@ -574,7 +588,7 @@ impl TurnState {
         assert!(!ingress.open.contains_key(&context), "one turn at a time holds a context's conversation lock");
         // This turn's hydration folds whatever the last turn answered.
         ingress.answered.remove(&context);
-        ingress.open.insert(context, Ingress { turn, yielded: false, opening, interrupt, pending: Vec::new(), delivered: Default::default() });
+        ingress.open.insert(context, Ingress { turn, yielded: false, opening, interrupt, pending: Vec::new(), pending_submit: None, delivered: Default::default() });
     }
 
     /// The running turn's original anchor, before hydration advances it.
@@ -619,9 +633,29 @@ impl TurnState {
             return false;
         }
         if !open.delivered.contains(&input.block) && !open.pending.iter().any(|p| p.block == input.block) {
+            let is_submit = matches!(input.wake, Wake::Submit { .. });
             open.pending.push(input);
+            if is_submit && open.can_wake_wait() && let Some(signal) = &open.pending_submit {
+                signal.send_if_modified(|pending| !std::mem::replace(pending, true));
+            }
         }
         true
+    }
+
+    /// Watch the pending-submit level of this exact running turn. The initial
+    /// snapshot and subscription share the lock used by offers and settlement.
+    /// Read the initial level before awaiting changes; a wait does not consume
+    /// input. Recheck eligibility before acting on a wake that could race a stop.
+    pub(crate) fn watch_pending_submit(&self, context: ContextId, turn: TurnId) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let mut ingress = self.ingress.lock();
+        let open = ingress.open.get_mut(&context)?;
+        if open.turn != turn || !open.can_wake_wait() { return None; }
+        if let Some(signal) = &open.pending_submit {
+            return Some(signal.subscribe());
+        }
+        let (signal, receiver) = tokio::sync::watch::channel(open.has_pending_submit());
+        open.pending_submit = Some(signal);
+        Some(receiver)
     }
 
     pub(super) fn pending_inputs(&self, context: ContextId, turn: TurnId) -> Vec<LiveInput> {
@@ -640,6 +674,10 @@ impl TurnState {
         open.delivered.extend(blocks.iter().copied());
         let delivered = &open.delivered;
         open.pending.retain(|input| !delivered.contains(&input.block));
+        if let Some(signal) = &open.pending_submit {
+            let queued = open.can_wake_wait() && open.has_pending_submit();
+            signal.send_if_modified(|pending| std::mem::replace(pending, queued) != queued);
+        }
     }
 
     /// Close the ingress and return input the turn accepted but never delivered.
@@ -647,6 +685,9 @@ impl TurnState {
         let mut ingress = self.ingress.lock();
         let open = ingress.open.remove(&context).expect("the turn that opened an ingress closes it");
         assert_eq!(open.turn, turn, "ingress belongs to the turn that opened it");
+        if let Some(signal) = open.pending_submit {
+            signal.send_replace(false);
+        }
         ingress.answered.insert(context, open.delivered);
         // Publish the closing slot before an offer can observe the closed door.
         if let Some(owner) = self.active.lock().get_mut(&context).and_then(|turns| turns.get_mut(&turn)) {
@@ -847,6 +888,72 @@ mod ingress_tests {
         assert_eq!(state.close_ingress(context, lease.id()), vec![note.clone()], "accepted input outlives the refusal");
         assert!(!state.offer_input(context, input(BlockId::new(context, PrincipalId::new(), 2))),
             "a closed ingress refuses input it did not deliver");
+    }
+
+    #[test]
+    fn pending_submit_watch_keeps_its_level_until_the_last_submit_settles() {
+        let state = TurnState::default();
+        let context = ContextId::new();
+        let principal = PrincipalId::new();
+        let first = input(BlockId::new(context, principal, 1));
+        let second = input(BlockId::new(context, principal, 2));
+        let third = input(BlockId::new(context, principal, 3));
+        let lease = state.begin(context);
+        let turn = lease.id();
+        state.open_ingress(context, turn, lease.interrupt());
+
+        assert!(state.offer_input(context, first.clone()));
+        let mut a = state.watch_pending_submit(context, turn).unwrap();
+        let mut b = state.watch_pending_submit(context, turn).unwrap();
+        assert!(*a.borrow_and_update() && *b.borrow_and_update(), "late subscribers see the pending submit");
+        assert!(state.offer_input(context, first.clone()));
+        assert!(state.offer_input(context, second.clone()));
+        state.settle_input(context, turn, &[first.block]);
+        assert_eq!(state.pending_inputs(context, turn), vec![second.clone()]);
+        assert!(*a.borrow());
+        assert!(!a.has_changed().unwrap(), "duplicates and partial settlement leave the level up");
+
+        state.settle_input(context, turn, &[second.block]);
+        assert!(a.has_changed().unwrap() && b.has_changed().unwrap());
+        assert!(!*a.borrow_and_update() && !*b.borrow_and_update());
+        let ping = LiveInput { block: BlockId::new(context, principal, 4), wake: Wake::Ping { principal } };
+        assert!(state.offer_input(context, ping.clone()));
+        assert!(state.offer_input(context, first), "accepted but already delivered");
+        assert!(!a.has_changed().unwrap() && !b.has_changed().unwrap());
+        assert!(state.offer_input(context, third.clone()));
+        assert!(a.has_changed().unwrap() && b.has_changed().unwrap());
+        assert!(*a.borrow_and_update() && *b.borrow_and_update(), "both listeners see the next submit");
+        state.settle_input(context, turn, &[third.block]);
+        assert!(!*a.borrow(), "non-submit input does not keep the level up");
+        assert_eq!(state.close_ingress(context, turn), vec![ping]);
+    }
+
+    #[test]
+    fn pending_submit_watch_is_bound_to_an_open_eligible_turn() {
+        let state = TurnState::default();
+        let context = ContextId::new();
+        let lease = state.begin(context);
+        let queued = state.begin(context);
+        let turn = lease.id();
+        assert!(state.watch_pending_submit(context, turn).is_none());
+        state.open_ingress(context, turn, lease.interrupt());
+        assert!(state.watch_pending_submit(context, queued.id()).is_none());
+        assert!(state.watch_pending_submit(ContextId::new(), turn).is_none());
+        let listener = state.watch_pending_submit(context, turn).unwrap();
+        assert!(!*listener.borrow());
+        let note = input(BlockId::new(context, PrincipalId::new(), 1));
+        assert!(state.offer_input(context, note.clone()));
+        assert!(*listener.borrow());
+
+        lease.interrupt().soft();
+        assert!(state.watch_pending_submit(context, turn).is_none(), "a stopping turn cannot claim the wake");
+        assert_eq!(state.close_ingress(context, turn), vec![note], "closing the watch does not drain the input");
+        assert!(!*listener.borrow());
+        assert!(listener.has_changed().is_err(), "closing drops the sender");
+        state.open_ingress(context, queued.id(), queued.interrupt());
+        assert!(state.watch_pending_submit(context, turn).is_none());
+        assert!(!*state.watch_pending_submit(context, queued.id()).unwrap().borrow());
+        assert!(state.close_ingress(context, queued.id()).is_empty());
     }
 
     #[test]

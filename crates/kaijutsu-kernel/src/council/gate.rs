@@ -2482,8 +2482,10 @@ fn runs_on_a_provider(
     context: ContextId,
     planned: &[kaish_kernel::PlannedStatement],
 ) -> Result<bool, String> {
-    let bound = crate::runtime::remote_run::RemoteSubmission::capture(&kernel.kernel_db().lock(), context)?.is_some();
-    Ok(bound && matches!(crate::execution::classify_planned(planned), crate::execution::ProgramTarget::Workspace))
+    if !matches!(crate::execution::classify_planned(planned), crate::execution::ProgramTarget::Workspace) {
+        return Ok(false);
+    }
+    Ok(crate::runtime::remote_run::RemoteSubmission::capture(&kernel.kernel_db().lock(), context)?.is_some())
 }
 
 /// Result of an off-path advisory tool-call guardian check.

@@ -15,8 +15,8 @@ impl KernelDb {
     /// back and leaves no context row, so no fork is left committed without
     /// its config (under deny-by-default, one with no loadout is locked out).
     ///
-    /// The source config is read up front (SELECTs) so the transaction holds
-    /// only the writes.
+    /// Read authority outside the transaction so a refused fork keeps the
+    /// latch. Read and validate project admission inside the transaction.
     pub fn insert_forked_context(
         &mut self,
         row: &ContextRow,
@@ -52,8 +52,7 @@ impl KernelDb {
         cwd: Option<&str>,
         then: impl FnOnce(&Connection) -> KernelDbResult<()>,
     ) -> KernelDbResult<()> {
-        let execution = self.execution_binding_with_cwd(source)?;
-        let env = self.get_context_env(source)?;
+        let env = self.explicit_context_exports(source)?;
         let egress = self.list_context_egress(source)?;
         // A parent's context-scoped MCP grants name servers declared for the
         // parent alone; the child keeps the rest of the loadout.
@@ -71,7 +70,7 @@ impl KernelDb {
             created_by: row.created_by,
         };
 
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.unchecked_transaction()?;
         Self::write_document_or_ignore(&tx, &doc)?;
         Self::write_context(&tx, row)?;
         if let Some(cwd) = cwd {
@@ -90,9 +89,6 @@ impl KernelDb {
         for host in &egress {
             Self::write_context_egress(&tx, row.context_id, host)?;
         }
-        if let Some((binding, rel_cwd)) = &execution {
-            Self::write_execution_binding(&tx, row.context_id, binding, rel_cwd)?;
-        }
         if let Some(binding) = binding {
             Self::write_binding(&tx, row.context_id, &binding)?;
         }
@@ -110,6 +106,7 @@ impl KernelDb {
         Self::copy_controls_for_fork(&tx, source, row.context_id)?;
         // The child is the same character as its source, answering to it.
         super::context_characters::copy_character_into(&tx, source, row.context_id)?;
+        self.copy_context_execution_and_project(source, row.context_id)?;
         Self::start_actor_on(&tx, row.context_id)?;
         then(&tx)?;
         tx.commit()?;

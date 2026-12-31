@@ -2,6 +2,15 @@
 
 use super::*;
 
+// Both the write guard and the audit use these predicates. Bindings that name
+// a guardian conservatively protect its models; only live snapshots contribute
+// additional models beyond the character's sheet.
+const DB_JUDGE: &str = "COALESCE(c.rc_dir IN ('guardian', 'judge'), 0)
+    OR EXISTS (SELECT 1 FROM characters WHERE guardian_id = c.principal_id)
+    OR EXISTS (SELECT 1 FROM contexts WHERE guardian_id = c.principal_id)";
+const LIVE_CONTEXT: &str = "ctx.archived_at IS NULL AND ctx.concluded_at IS NULL";
+const LIVE_CHARACTER: &str = "c.retired_at IS NULL";
+
 /// One configured LLM endpoint. `name` is the free-form handle; `kind` is the
 /// closed code-owned enum. See the `backends` table comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,13 +295,12 @@ impl KernelDb {
         model: &str,
         configured: &[String],
     ) -> KernelDbResult<Option<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT c.name,
-                    COALESCE(c.rc_dir IN ('guardian', 'judge'), 0)
-                    OR EXISTS (SELECT 1 FROM characters WHERE guardian_id = c.principal_id)
-                    OR EXISTS (SELECT 1 FROM contexts WHERE guardian_id = c.principal_id)
+        // Keep this lookup character-led: context_slots has no backend index,
+        // but contexts is indexed by performer, and slots by context ID.
+        let sql = format!(
+            "SELECT DISTINCT c.name, {DB_JUDGE}
              FROM characters c
-             WHERE c.retired_at IS NULL
+             WHERE {LIVE_CHARACTER}
                AND (
                    EXISTS (
                        SELECT 1 FROM character_models m
@@ -306,13 +314,11 @@ impl KernelDb {
                        SELECT 1 FROM context_slots cs
                        JOIN contexts ctx ON ctx.context_id = cs.context_id
                        WHERE ctx.performer = c.principal_id
-                         AND ctx.archived_at IS NULL
-                         AND ctx.concluded_at IS NULL
-                         AND cs.backend_id = ?1
-                         AND cs.model = ?2
+                         AND {LIVE_CONTEXT} AND cs.backend_id = ?1 AND cs.model = ?2
                    )
                )",
-        )?;
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![blob_param(backend.as_bytes()), model])?;
         while let Some(row) = rows.next()? {
             let name: String = row.get(0)?;
@@ -321,6 +327,35 @@ impl KernelDb {
             }
         }
         Ok(None)
+    }
+
+    /// The same protection check in bulk, without returning the users to the audit.
+    pub(crate) fn protected_models(&self, configured: &[String]) -> KernelDbResult<HashSet<(BackendId, String)>> {
+        let sql = format!(
+            "WITH model_uses(principal_id, backend_id, model) AS (
+                SELECT principal_id, backend_id, model FROM character_models
+                UNION
+                SELECT principal_id, backend_id, model FROM character_slots
+                UNION
+                SELECT ctx.performer, s.backend_id, s.model FROM context_slots s
+                JOIN contexts ctx ON ctx.context_id = s.context_id
+                WHERE {LIVE_CONTEXT}
+             )
+             SELECT u.backend_id, u.model, c.name, {DB_JUDGE}
+             FROM model_uses u JOIN characters c ON c.principal_id = u.principal_id
+             WHERE {LIVE_CHARACTER}",
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        let configured: HashSet<&str> = configured.iter().map(String::as_str).collect();
+        let mut models = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(2)?;
+            if row.get::<_, bool>(3)? || configured.contains(name.as_str()) {
+                models.insert((read_backend_id(row, 0)?, row.get(1)?));
+            }
+        }
+        Ok(models)
     }
 
     /// Insert or replace one backend's per-model metadata row.

@@ -15,7 +15,7 @@ use capnp::capability::Promise;
 use capnp_rpc::{RpcSystem, rpc_twoparty_capnp, twoparty};
 use futures::AsyncReadExt;
 use kaijutsu_client::{
-    HostKeyPolicy, KeySource, SshClient, SshConfig, context_create_argv,
+    HostKeyPolicy, KernelHandle, KeySource, RpcClient, SshClient, SshConfig, context_create_argv,
     context_id_from_create_result,
 };
 use kaijutsu_kernel::mcp::{
@@ -25,8 +25,8 @@ use kaijutsu_kernel::mcp::{
 use kaijutsu_server::kaishd_capnp::{self, kaishd_host, kaishd_provider};
 use kaijutsu_server::{AuthDb, KeyRole, SharedKernel, SshServer, SshServerConfig, kaishd_reader_options};
 use kaijutsu_types::kaishd::{
-    Hello, OpStatus, OpStatusState, Profile, Reject, RejectReason,
-    RunKaishReply, RunKaishRequest, RunOutcome, Termination,
+    CommitFingerprint, CommitRequest, Hello, OpStatus, OpStatusState, Profile, Reject, RejectReason,
+    RunKaishReply, RunKaishRequest, RunOutcome, Termination, commit_message,
 };
 use kaijutsu_types::{
     ContextId, SSH_KAISHD_SUBSYSTEM, SSH_UI_SUBSYSTEM, SSH_SFTP_SUBSYSTEM, SSH_SHARE_SUBSYSTEM,
@@ -43,6 +43,8 @@ use crate::common::{PERFORMER, run_local};
 
 const CAT: &str = "cat .kaishd-sentinel";
 const WAIT: Duration = Duration::from_secs(10);
+// Let the supervisor reach the create handler without approving workspace programs.
+const SUPERVISOR_GATE: &str = "\n[character.probe]\nallow = [\"kj context create\"]\n";
 
 struct Fixture {
     addr: SocketAddr,
@@ -60,6 +62,10 @@ impl Fixture {
     }
 
     async fn start_with_keys(keys: Option<&std::path::Path>) -> Self {
+        Self::start_with_gate(keys, "").await
+    }
+
+    async fn start_with_gate(keys: Option<&std::path::Path>, gate_suffix: &str) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut config = SshServerConfig::ephemeral(addr.port());
@@ -82,7 +88,7 @@ impl Fixture {
         std::fs::create_dir_all(&kernel_config).unwrap();
         std::fs::write(
             kernel_config.join("gate.toml"),
-            concat!(include_str!("../../../assets/defaults/gate.toml"), "\n[global]\nallow = [\"wc\"]\n"),
+            format!("{}{gate_suffix}", concat!(include_str!("../../../assets/defaults/gate.toml"), "\n[global]\nallow = [\"wc\"]\n")),
         )
         .unwrap();
 
@@ -110,6 +116,22 @@ grants = ["facade:shell", "facade:shell_readonly", "exec", "builtin.file", "buil
 "#,
         )
         .unwrap();
+
+        // The project test uses the shipped roles unchanged. Only the mock
+        // provider accepts their programs; the kernel has no host execution.
+        for (character, template) in [("coder-sol", "coder"), ("reviewer-fixture", "reviewer")] {
+            let body = kaijutsu_kernel::authority_seed::authority_template(template).unwrap();
+            kaijutsu_kernel::authority_seed::write_authority_file_if_absent(&rc_root, character, body).unwrap();
+        }
+        crate::common::seed_authority_in(&rc_root, "outsider", "supervisor");
+
+        // This fixture grants neither person input nor turn completion. Run
+        // a create lifecycle that loads only the tools the test provided.
+        let worker = rc_root.join("project-worker");
+        std::fs::create_dir_all(worker.join("create")).unwrap();
+        std::fs::write(worker.join("rc.toml"), "[supervise]\nspawnable = true\n").unwrap();
+        std::fs::write(worker.join("create/S10-load.kai"),
+            "kj tool load 'builtin.shell:shell' 'builtin.shell_readonly:shell_readonly' 'builtin.file:read'\n").unwrap();
 
         let root = config.root_key();
         let auth_path = config.auth_db_path.clone().unwrap();
@@ -170,6 +192,52 @@ grants = ["facade:shell", "facade:shell_readonly", "exec", "builtin.file", "buil
     }
 }
 
+struct SupervisorSeat {
+    _client: RpcClient,
+    kj: KernelHandle,
+    context: ContextId,
+    principal: kaijutsu_types::PrincipalId,
+}
+
+impl SupervisorSeat {
+    async fn create(f: &Fixture, operator: &KernelHandle, root: ContextId) -> Self {
+        Self::named(f, operator, root, "probe", "project-supervisor").await
+    }
+
+    async fn named(f: &Fixture, operator: &KernelHandle, root: ContextId, name: &str, label: &str) -> Self {
+        let args = ["character", "create", name, "--rc", "banto"].map(String::from);
+        let result = operator.execute_kj_quiet(root, &args).await.unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let args = context_create_argv(label, name, None);
+        let result = operator.execute_kj_quiet(root, &args).await.unwrap();
+        let context = context_id_from_create_result(&result).expect("create supervisor context");
+        let principal = {
+            let db = f.server.kernel_db.lock();
+            let supervisor = db.get_character_by_name(name).unwrap().unwrap();
+            assert!(!supervisor.root);
+            assert_ne!(db.context_holder(root).unwrap(), Some(supervisor.principal_id));
+            assert_eq!(db.context_holder(context).unwrap(), Some(supervisor.principal_id));
+            supervisor.principal_id
+        };
+        let binding = f.server.kernel.broker().binding(&context).await.unwrap();
+        assert!(binding.has_authority("supervise"));
+        assert!(!binding.has_authority("operator"));
+
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        AuthDb::open(&f.auth_path).unwrap()
+            .add_key_with_role(principal, key.public_key(), Some("supervisor fixture"), KeyRole::Agent)
+            .unwrap();
+        let client = kaijutsu_client::connect_ssh(SshConfig {
+            username: name.into(),
+            key_source: KeySource::InMemory(Arc::new(key)),
+            ..f.root.clone()
+        }).await.unwrap();
+        assert_eq!(client.whoami().await.unwrap().principal_id, principal);
+        let (kj, _) = client.bind_kernel().await.unwrap();
+        Self { _client: client, kj, context, principal }
+    }
+}
+
 struct MockConnection {
     ssh: SshClient,
     host: kaishd_host::Client,
@@ -227,7 +295,75 @@ impl MockConnection {
 
 type RunHandler = Box<dyn Fn(RunKaishRequest) -> RunKaishReply>;
 
+#[derive(Default)]
+struct ProjectFile {
+    calls: Vec<&'static str>,
+    content: String,
+}
+
+const COMMIT_ADD: &str = "git add -- 'note.txt'";
+const COMMIT_COMMAND: &str = "git commit -m 'update note'";
+const COMMIT_MERGE: &str = "git merge --ff-only 'topic'";
+const COMMIT_DONE: &str = "checked commit complete\n";
+const DIFF_CANARY: &str = "fixture added line not for the caller";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitCall {
+    Inspect,
+    GuardedRun,
+}
+
+#[derive(Clone, Copy, Default)]
+enum EvidenceCase {
+    #[default]
+    Clean,
+    Credential,
+    Oversize,
+    Malformed,
+}
+
+const FIXTURE_COMMIT_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const CONFIRMED_COMMIT_STDOUT: &str = "guarded commit 0123456\n";
+const UNCERTAIN_COMMIT_STDERR: &str =
+    "the ref update could not be confirmed; inspect the repository before another commit\n";
+const CONFIRMED_COMMIT_STDERR: &str =
+    "the ref was updated, but Git did not finish cleanly; inspect the repository before another commit\n";
+
+#[derive(Clone, Copy, Default)]
+enum CommitCompletion {
+    #[default]
+    Success,
+    Uncertain,
+    PublishedWithError,
+}
+
+#[derive(Default)]
+struct MockCommit {
+    calls: Vec<CommitCall>,
+    staged: bool,
+    revision: u8,
+    committed: usize,
+    inspected: Option<CommitFingerprint>,
+    submitted: Option<CommitFingerprint>,
+    change_on_inspection: bool,
+    legacy: bool,
+    evidence: EvidenceCase,
+    completion: CommitCompletion,
+}
+
+impl MockCommit {
+    fn fingerprint(&self) -> CommitFingerprint {
+        CommitFingerprint { version: 1, digest: [self.revision; 32] }
+    }
+}
+
+fn fixture_credential() -> String {
+    ["gh", "p_", "0123456789", "0123456789", "0123456789"].concat()
+}
+
 struct MockProvider {
+    project_file: Option<Rc<RefCell<ProjectFile>>>,
+    commit: Option<Rc<RefCell<MockCommit>>>,
     ping_ok: Rc<RefCell<bool>>,
     hang_ping: Rc<RefCell<bool>>,
     handler: Rc<RunHandler>,
@@ -240,6 +376,8 @@ struct MockProvider {
 impl MockProvider {
     fn new(handler: impl Fn(RunKaishRequest) -> RunKaishReply + 'static) -> Self {
         Self {
+            project_file: None,
+            commit: None,
             ping_ok: Rc::new(RefCell::new(true)),
             hang_ping: Rc::new(RefCell::new(false)),
             handler: Rc::new(Box::new(handler)),
@@ -280,6 +418,98 @@ impl kaishd_provider::Server for MockProvider {
             return Promise::from_future(std::future::pending());
         }
         let reply = (self.handler)(req);
+        write_run_reply(results.get().init_res(), &reply);
+        Promise::ok(())
+    }
+
+    fn inspect_commit(
+        self: Rc<Self>,
+        params: kaishd_provider::InspectCommitParams,
+        mut results: kaishd_provider::InspectCommitResults,
+    ) -> Promise<(), capnp::Error> {
+        let Some(commit) = &self.commit else {
+            return Promise::err(capnp::Error::unimplemented("legacy fixture".into()));
+        };
+        let mut commit = commit.borrow_mut();
+        commit.calls.push(CommitCall::Inspect);
+        if commit.legacy {
+            return Promise::err(capnp::Error::unimplemented("legacy fixture".into()));
+        }
+        let req = read_commit_req(params.get().unwrap().get_req().unwrap());
+        assert_commit_request(&req);
+        assert!(commit.staged, "inspection must see the staged file");
+        let mut evidence = results.get().init_res().init_inspected();
+        let state = commit.fingerprint();
+        commit.inspected = Some(state);
+        let mut fingerprint = evidence.reborrow().init_fingerprint();
+        fingerprint.set_version(state.version);
+        if matches!(commit.evidence, EvidenceCase::Malformed) {
+            fingerprint.set_digest(&state.digest[..31]);
+        } else {
+            fingerprint.set_digest(&state.digest);
+        }
+        let added = match commit.evidence {
+            EvidenceCase::Credential => format!("{DIFF_CANARY}\n{}\n", fixture_credential()),
+            EvidenceCase::Oversize => format!("{DIFF_CANARY}\n{}", "x".repeat(2 * 1024 * 1024)),
+            _ => format!("{DIFF_CANARY}\n"),
+        };
+        evidence.set_added(added.as_str());
+        evidence.set_message(commit_message(&req.messages).unwrap().as_str());
+        evidence.set_remotes("origin\thttps://forge.example/team/notes.git (fetch)\norigin\thttps://forge.example/team/notes.git (push)\n");
+        evidence.set_author_email("author@example.com");
+        evidence.set_committer_email("committer@example.com");
+        if std::mem::take(&mut commit.change_on_inspection) {
+            commit.revision += 1;
+        }
+        Promise::ok(())
+    }
+
+    fn run_guarded_commit(
+        self: Rc<Self>,
+        params: kaishd_provider::RunGuardedCommitParams,
+        mut results: kaishd_provider::RunGuardedCommitResults,
+    ) -> Promise<(), capnp::Error> {
+        let Some(commit) = &self.commit else {
+            return Promise::err(capnp::Error::unimplemented("legacy fixture".into()));
+        };
+        let mut commit = commit.borrow_mut();
+        commit.calls.push(CommitCall::GuardedRun);
+        if commit.legacy {
+            return Promise::err(capnp::Error::unimplemented("legacy fixture".into()));
+        }
+        let params = params.get().unwrap();
+        let req = read_commit_req(params.get_req().unwrap());
+        assert_commit_request(&req);
+        let expected = params.get_expected_fingerprint().unwrap();
+        commit.submitted = expected.get_digest().unwrap().try_into().ok().map(|digest| CommitFingerprint {
+            version: expected.get_version(), digest,
+        });
+        let reply = if !commit.staged || commit.submitted != Some(commit.fingerprint()) {
+            RunKaishReply::Rejected(Reject {
+                reason: RejectReason::StaleAnchor,
+                message: "staged inputs changed since inspection".into(),
+            })
+        } else {
+            let outcome = match commit.completion {
+                CommitCompletion::Success => ok_outcome(COMMIT_DONE, &req.run.cwd),
+                CommitCompletion::Uncertain => RunOutcome {
+                    exit_code: 1,
+                    stderr: UNCERTAIN_COMMIT_STDERR.as_bytes().to_vec(),
+                    ..ok_outcome("", "")
+                },
+                CommitCompletion::PublishedWithError => RunOutcome {
+                    exit_code: 1,
+                    stderr: CONFIRMED_COMMIT_STDERR.as_bytes().to_vec(),
+                    source_head: Some(FIXTURE_COMMIT_HEAD.into()),
+                    ..ok_outcome(CONFIRMED_COMMIT_STDOUT, "")
+                },
+            };
+            if !matches!(commit.completion, CommitCompletion::Uncertain) {
+                commit.staged = false;
+                commit.committed += 1;
+            }
+            RunKaishReply::Completed(outcome)
+        };
         write_run_reply(results.get().init_res(), &reply);
         Promise::ok(())
     }
@@ -347,9 +577,24 @@ impl kaishd_provider::Server for MockProvider {
 
     fn file_read(
         self: Rc<Self>,
-        _params: kaishd_provider::FileReadParams,
+        params: kaishd_provider::FileReadParams,
         mut results: kaishd_provider::FileReadResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(file) = &self.project_file {
+            let req = params.get().unwrap().get_req().unwrap();
+            let cwd = req.get_cwd().unwrap().to_str().unwrap();
+            let path = req.get_path().unwrap().to_str().unwrap();
+            assert_eq!(format!("{cwd}/{path}"), "repo/src/demo.txt");
+            let mut file = file.borrow_mut();
+            file.calls.push("read");
+            let mut ok = results.get().init_res().init_ok();
+            ok.set_path("repo/src/demo.txt");
+            ok.set_content(file.content.as_str());
+            ok.set_total_lines(1);
+            ok.set_shown_from(1);
+            ok.set_shown_to(1);
+            return Promise::ok(());
+        }
         let mut r = results.get().init_res().init_rejected();
         r.set_reason(kaishd_capnp::RejectReason::PolicyDenied);
         r.set_message("mock file_read unconfigured");
@@ -361,6 +606,9 @@ impl kaishd_provider::Server for MockProvider {
         _params: kaishd_provider::FileEditParams,
         mut results: kaishd_provider::FileEditResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(file) = &self.project_file {
+            file.borrow_mut().calls.push("edit");
+        }
         let mut r = results.get().init_res().init_rejected();
         r.set_reason(kaishd_capnp::RejectReason::PolicyDenied);
         r.set_message("mock file_edit unconfigured");
@@ -369,9 +617,22 @@ impl kaishd_provider::Server for MockProvider {
 
     fn file_write(
         self: Rc<Self>,
-        _params: kaishd_provider::FileWriteParams,
+        params: kaishd_provider::FileWriteParams,
         mut results: kaishd_provider::FileWriteResults,
     ) -> Promise<(), capnp::Error> {
+        if let Some(file) = &self.project_file {
+            let req = params.get().unwrap().get_req().unwrap();
+            let cwd = req.get_cwd().unwrap().to_str().unwrap();
+            let path = req.get_path().unwrap().to_str().unwrap();
+            assert_eq!(format!("{cwd}/{path}"), "repo/src/demo.txt");
+            let mut file = file.borrow_mut();
+            file.calls.push("write");
+            file.content = String::from_utf8(req.get_content().unwrap().to_vec()).unwrap();
+            let mut ok = results.get().init_res().init_ok();
+            ok.set_path("repo/src/demo.txt");
+            ok.set_bytes_written(file.content.len() as u64);
+            return Promise::ok(());
+        }
         let mut r = results.get().init_res().init_rejected();
         r.set_reason(kaishd_capnp::RejectReason::PolicyDenied);
         r.set_message("mock file_write unconfigured");
@@ -582,6 +843,23 @@ async fn call_shell_tool(
     stdin: Option<&str>,
     background: bool,
 ) -> McpResult<KernelToolResult> {
+    let mut arguments = json!({"command": command});
+    if let Some(s) = stdin {
+        arguments["stdin"] = json!(s);
+    }
+    if background {
+        arguments["run_in_background"] = json!(true);
+    }
+    call_worker_tool(server, context, instance, tool, arguments).await
+}
+
+async fn call_worker_tool(
+    server: &SharedKernel,
+    context: ContextId,
+    instance: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> McpResult<KernelToolResult> {
     let (performer, reviewer) = {
         let db = server.kernel_db.lock();
         let performer = db.get_context(context).unwrap().unwrap().performer.unwrap();
@@ -593,13 +871,6 @@ async fn call_shell_tool(
     };
     let caller = CallContext::new(performer, context, SessionId::new(), server.kernel.id())
         .with_actor(performer, reviewer);
-    let mut arguments = json!({"command": command});
-    if let Some(s) = stdin {
-        arguments["stdin"] = json!(s);
-    }
-    if background {
-        arguments["run_in_background"] = json!(true);
-    }
     let params = KernelCallParams {
         instance: InstanceId::new(instance),
         tool: tool.into(),
@@ -652,6 +923,780 @@ async fn shell_ro_env(server: &SharedKernel, context: ContextId, command: &str) 
         panic!("{result:?}")
     };
     envelope.clone()
+}
+
+#[test]
+fn explicit_operator_export_dispatches_shell_and_file() {
+    run_local(|| async {
+        let f = Fixture::start().await;
+        let mock = MockProvider::new(|req| {
+            assert_eq!(req.workspace, "checkout");
+            assert_eq!(req.generation, "g1");
+            assert!(req.cwd.is_empty(), "explicit binding must start at the export root");
+            assert!(req.read_only);
+            RunKaishReply::Completed(ok_outcome("/work/checkout\n", &req.cwd))
+        });
+        let seen = Rc::clone(&mock.seen_programs);
+        let mut hello = hello_v2(&f.fingerprint, "/work/checkout", "g1", [41u8; 16], 1);
+        hello.label = Some("build/linux".into());
+        let conn = MockConnection::connect_and_register(&f.provider, &hello, capnp_rpc::new_client(mock))
+            .await
+            .unwrap();
+        f.wait_online(true).await;
+
+        let client = kaijutsu_client::connect_ssh(f.root.clone()).await.unwrap();
+        let (kj, _) = client.bind_kernel().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap())
+            .unwrap()
+            .context_id;
+        let create = ["character", "create", "probe", "--rc", "banto"].map(String::from);
+        let result = kj.execute_kj_quiet(root, &create).await.unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let mut args = context_create_argv("explicit-export", "probe", None);
+        args.extend(["--execution", "build/linux", "--workspace", "checkout"].map(String::from));
+        let ctx = context_id_from_create_result(&kj.execute_kj_quiet(root, &args).await.unwrap())
+            .expect("explicit operator binding");
+        let (stored, performer, reviewer) = {
+            let db = f.server.kernel_db.lock();
+            (
+                db.execution_binding(ctx).unwrap().expect("stored execution binding"),
+                db.context_holder(ctx).unwrap().expect("worker performer"),
+                db.context_holder(root).unwrap(),
+            )
+        };
+        assert_eq!(stored.fingerprint, f.fingerprint);
+        assert_eq!(stored.workspace, "checkout");
+        assert_eq!(stored.generation, "g1");
+
+        let env = shell_ro_env(&f.server, ctx, "pwd").await;
+        assert_eq!(env["status"], "done", "{env}");
+        assert_eq!(env["stdout"], "/work/checkout\n");
+
+        // The mock's typed read rejection distinguishes provider dispatch from a local read.
+        let caller = CallContext::new(performer, ctx, SessionId::new(), f.server.kernel.id())
+            .with_actor(performer, reviewer);
+        let params = KernelCallParams {
+            instance: InstanceId::new("builtin.file"),
+            tool: "read".into(),
+            arguments: json!({"path": ".kaishd-sentinel"}),
+        };
+        let read = f.server.kernel.broker().call_tool(params, &caller, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(read.is_error, "{read:?}");
+        assert!(read.content.iter().any(|item| matches!(item,
+            ToolContent::Text(text) if text.contains("mock file_read unconfigured")
+        )), "{read:?}");
+        assert_eq!(seen.borrow().as_slice(), ["pwd"]);
+        conn.disconnect().await;
+    });
+}
+
+#[test]
+fn workspace_only_create_rejects_export_without_project() {
+    run_local(|| async {
+        let f = Fixture::start().await;
+        let mock = MockProvider::new(|_| RunKaishReply::Completed(ok_outcome("", "")));
+        let seen = Rc::clone(&mock.seen_programs);
+        let hello = hello_v2(&f.fingerprint, "/work/checkout", "g1", [42u8; 16], 1);
+        let conn = MockConnection::connect_and_register(&f.provider, &hello, capnp_rpc::new_client(mock))
+            .await
+            .unwrap();
+        f.wait_online(true).await;
+
+        let client = kaijutsu_client::connect_ssh(f.root.clone()).await.unwrap();
+        let (kj, _) = client.bind_kernel().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap())
+            .unwrap()
+            .context_id;
+        // Even an operator must not resolve an online export as a project.
+        let mut args = context_create_argv("rejected-worker", PERFORMER, None);
+        args.extend(["--workspace", "checkout"].map(String::from));
+        let result = kj.execute_kj_quiet(root, &args).await.unwrap();
+        assert_ne!(result.exit_code, 0, "{}", result.stdout);
+        assert!(f.server.kernel_db.lock().find_context_by_label("rejected-worker").unwrap().is_none());
+        assert!(seen.borrow().is_empty());
+        conn.disconnect().await;
+
+        let diagnostic = format!("{}\n{}", result.stdout, result.stderr);
+        assert!(diagnostic.contains("project") && !diagnostic.contains("--execution"),
+            "workspace-only create must refuse the missing project, not require raw export selection: {diagnostic}");
+    });
+}
+
+#[test]
+fn nonoperator_supervisor_can_create_worker_but_not_select_export() {
+    run_local(|| async {
+        let f = Fixture::start_with_gate(None, SUPERVISOR_GATE).await;
+        let mock = MockProvider::new(|_| RunKaishReply::Completed(ok_outcome("", "")));
+        let seen = Rc::clone(&mock.seen_programs);
+        let mut hello = hello_v2(&f.fingerprint, "/work/checkout", "g1", [43u8; 16], 1);
+        hello.label = Some("build/linux".into());
+        let conn = MockConnection::connect_and_register(&f.provider, &hello, capnp_rpc::new_client(mock))
+            .await
+            .unwrap();
+        f.wait_online(true).await;
+        let export = f.server.kernel.execution().resolve("build/linux", "checkout")
+            .expect("fixture export resolves by its friendly label");
+        assert_eq!(export.fingerprint, f.fingerprint);
+
+        let operator = kaijutsu_client::connect_ssh(f.root.clone()).await.unwrap();
+        let (operator_kj, _) = operator.bind_kernel().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &operator_kj.list_contexts().await.unwrap())
+            .unwrap()
+            .context_id;
+        let args = ["character", "create", "builder", "--rc", "actor"].map(String::from);
+        let result = operator_kj.execute_kj_quiet(root, &args).await.unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let supervisor = SupervisorSeat::create(&f, &operator_kj, root).await;
+
+        let args = context_create_argv("ordinary-worker", "builder", None);
+        let result = supervisor.kj.execute_kj_quiet(supervisor.context, &args).await.unwrap();
+        let child = context_id_from_create_result(&result).expect("supervisor can create a spawnable worker");
+        {
+            let db = f.server.kernel_db.lock();
+            let row = db.get_context(child).unwrap().unwrap();
+            let builder = db.get_character_by_name("builder").unwrap().unwrap();
+            assert_eq!(row.created_by, supervisor.principal);
+            assert_eq!(row.supervisor_ctx, Some(supervisor.context));
+            assert_eq!(row.performer, Some(builder.principal_id));
+            assert!(db.execution_binding(child).unwrap().is_none());
+        }
+
+        let mut args = context_create_argv("raw-export-worker", "builder", None);
+        args.extend(["--execution", "build/linux", "--workspace", "checkout"].map(String::from));
+        let result = supervisor.kj.execute_kj_quiet(supervisor.context, &args).await.unwrap();
+        assert_ne!(result.exit_code, 0, "{}", result.stdout);
+        let diagnostic = format!("{}\n{}", result.stdout, result.stderr);
+        assert!(diagnostic.contains("context create --execution") && diagnostic.contains("'operator'"),
+            "raw export selection must fail on operator authority: {diagnostic}");
+        assert!(f.server.kernel_db.lock().find_context_by_label("raw-export-worker").unwrap().is_none());
+        assert!(seen.borrow().is_empty());
+        conn.disconnect().await;
+    });
+}
+
+#[test]
+fn nonoperator_supervisor_places_builder_by_project_slug() {
+    run_local(|| async {
+        let f = Fixture::start_with_gate(None, SUPERVISOR_GATE).await;
+        let mock = MockProvider::new(|req| {
+            assert_eq!(req.workspace, "checkout");
+            assert_eq!(req.generation, "g1");
+            assert_eq!(req.cwd, "repo");
+            assert!(req.read_only);
+            assert!(!req.background);
+            match req.program.as_str() {
+                "pwd" => RunKaishReply::Completed(ok_outcome("/work/checkout/repo\n", &req.cwd)),
+                CAT => {
+                    assert!(req.env.iter().any(|var| var.name == "FIXTURE" && var.value == "project"),
+                        "the child must send its project defaults: {:?}", req.env);
+                    RunKaishReply::Completed(ok_outcome("provider project sentinel\n", &req.cwd))
+                }
+                other => panic!("unexpected project provider request: {other}"),
+            }
+        });
+        let seen = Rc::clone(&mock.seen_programs);
+        let mut hello = hello_v2(&f.fingerprint, "/work/checkout", "g1", [44u8; 16], 1);
+        hello.label = Some("build/linux".into());
+        hello.profile = Profile::Exec;
+        let conn = MockConnection::connect_and_register(&f.provider, &hello, capnp_rpc::new_client(mock))
+            .await
+            .unwrap();
+        f.wait_online(true).await;
+
+        let operator = kaijutsu_client::connect_ssh(f.root.clone()).await.unwrap();
+        let (operator_kj, _) = operator.bind_kernel().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &operator_kj.list_contexts().await.unwrap())
+            .unwrap().context_id;
+        let args = ["character", "create", "builder", "--rc", "project-worker"].map(String::from);
+        let result = operator_kj.execute_kj_quiet(root, &args).await.unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let supervisor = SupervisorSeat::create(&f, &operator_kj, root).await;
+        let root_name = {
+            let db = f.server.kernel_db.lock();
+            let root = db.live_lineage_root(supervisor.context).unwrap().expect("supervisor lineage root");
+            db.get_character(root).unwrap().unwrap().name
+        };
+
+        // Both spellings resolve "checkout", but only the project starts in repo.
+        let args = ["workspace", "project", "checkout", "--execution", "build/linux", "--export", "checkout",
+            "--dir", "repo", "--env", "FIXTURE=project"].map(String::from);
+        let result = operator_kj.execute_kj_quiet(root, &args).await.expect("operator can submit project configuration");
+        assert_eq!(result.exit_code, 0, "operator project configuration: {} {}", result.stdout, result.stderr);
+        assert_eq!(seen.borrow().as_slice(), ["pwd"], "configuration must validate the provider directory");
+
+        for grant in [
+            ["workspace", "grant", "checkout", "--root", root_name.as_str(), "--use", "probe", "--access", "member"],
+            ["workspace", "grant", "checkout", "--root", root_name.as_str(), "--use", "builder", "--access", "build"],
+            ["workspace", "grant", "checkout", "--root", root_name.as_str(), "--place", "probe", "--worker", "builder"],
+        ] {
+            let result = operator_kj.execute_kj_quiet(root, &grant.map(String::from)).await.unwrap();
+            assert_eq!(result.exit_code, 0, "operator grant {grant:?}: {} {}", result.stdout, result.stderr);
+        }
+
+        let explicit = project_command(&operator_kj, root, &["context", "create", "builder", "--name", "raw-builder",
+            "--execution", "build/linux", "--workspace", "checkout"]).await;
+        let raw = context_id_from_create_result(&explicit).unwrap();
+        let info = shell_ro_env(&f.server, raw, "kj context info .").await;
+        assert_eq!(info["status"], "done", "{info}");
+        assert_eq!(info["data"]["execution_rel_cwd"], "", "{info}");
+        assert!(info["data"]["project"].is_null() && info["data"]["env"]["FIXTURE"].is_null());
+
+        let mut args = context_create_argv("project-builder", "builder", None);
+        args.extend(["--workspace", "checkout"].map(String::from));
+        let result = supervisor.kj.execute_kj_quiet(supervisor.context, &args).await.unwrap();
+        assert_eq!(result.exit_code, 0, "project placement: {} {}", result.stdout, result.stderr);
+        let child = context_id_from_create_result(&result).expect("nonoperator supervisor places a builder by project slug");
+        assert_eq!(seen.borrow().as_slice(), ["pwd", "pwd"], "placement must recheck the provider directory");
+        {
+            let db = f.server.kernel_db.lock();
+            let row = db.get_context(child).unwrap().unwrap();
+            assert_eq!(row.created_by, supervisor.principal);
+            assert_eq!(row.supervisor_ctx, Some(supervisor.context));
+            let bound = db.execution_binding(child).unwrap().expect("project execution binding");
+            assert_eq!(bound.fingerprint, f.fingerprint);
+            assert_eq!(bound.workspace, "checkout");
+            assert_eq!(bound.generation, "g1");
+            assert_eq!(db.execution_rel_cwd(child).unwrap().as_deref(), Some("repo"));
+        }
+        let env = shell_ro_env(&f.server, child, CAT).await;
+        assert_eq!(env["status"], "done", "{env}");
+        assert_eq!(env["stdout"], "provider project sentinel\n");
+        assert_eq!(seen.borrow().as_slice(), ["pwd", "pwd", CAT]);
+        conn.disconnect().await;
+
+        f.wait_online(false).await;
+        let offline = call_shell_tool(&f.server, child, ShellServer::INSTANCE_READONLY,
+            ShellServer::TOOL_READONLY, CAT, None, false).await;
+        match offline {
+            Ok(result) => {
+                assert!(result.is_error, "offline project must not run locally: {result:?}");
+                assert!(matches!(result.content.as_slice(), [ToolContent::Json(env)]
+                    if env["status"] == "rejected" && env.to_string().contains("unavailable")), "{result:?}");
+            }
+            Err(error) => assert!(error.to_string().contains("unavailable"), "{error:?}"),
+        }
+        assert_eq!(seen.borrow().as_slice(), ["pwd", "pwd", CAT]);
+    });
+}
+
+async fn project_command(kj: &KernelHandle, ctx: ContextId, argv: &[&str]) -> kaijutsu_client::rpc::KjExecutionResult {
+    let args: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+    let result = kj.execute_kj_quiet(ctx, &args).await.unwrap();
+    assert_eq!(result.exit_code, 0, "{argv:?}: {} {}", result.stdout, result.stderr);
+    result
+}
+
+async fn project_roles(f: &Fixture, operator: &KernelHandle, root: ContextId) -> (SupervisorSeat, String) {
+    for (name, rc) in [("coder-sol", "coder"), ("reviewer-fixture", "reviewer")] {
+        project_command(operator, root, &["character", "create", name, "--rc", rc]).await;
+    }
+    let lead = SupervisorSeat::create(f, operator, root).await;
+    let owner = {
+        let db = f.server.kernel_db.lock();
+        let id = db.live_lineage_root(lead.context).unwrap().unwrap();
+        db.get_character(id).unwrap().unwrap().name
+    };
+    for (name, access) in [("probe", "member"), ("coder-sol", "build"), ("reviewer-fixture", "read")] {
+        project_command(operator, root, &["workspace", "grant", "kaijutsu", "--root", &owner, "--use", name, "--access", access]).await;
+        if name != "probe" {
+            project_command(operator, root, &["workspace", "grant", "kaijutsu", "--root", &owner, "--place", "probe", "--worker", name]).await;
+        }
+    }
+    (lead, owner)
+}
+
+#[test]
+fn project_shipped_coder_and_reviewer_share_files_not_authority() {
+    run_local(|| async {
+        let gate = format!("{SUPERVISOR_GATE}\n[character.coder-sol]\nallow = [\"cd\", \"fixture-build\", \"builtin.file:write\"]\n");
+        let f = Fixture::start_with_gate(None, &gate).await;
+        let mut mock = MockProvider::new(|req| {
+            assert_eq!((req.workspace.as_str(), req.generation.as_str()), ("checkout", "g1"));
+            assert!(!req.background);
+            let response = match req.program.as_str() {
+                "pwd" => {
+                    assert!(req.read_only);
+                    assert_eq!(req.cwd, "repo");
+                    ok_outcome("/work/checkout/repo\n", "repo")
+                }
+                "cd src" => {
+                    assert_eq!(req.cwd, "repo");
+                    ok_outcome("", "repo/src")
+                }
+                "fixture-build" => {
+                    assert!(!req.read_only);
+                    assert_eq!(req.cwd, "repo/src");
+                    assert!(req.env.iter().any(|v| v.name == "FIXTURE" && v.value == "shared"));
+                    ok_outcome("built on provider\n", "repo/src")
+                }
+                other => panic!("unexpected workspace program: {other}"),
+            };
+            RunKaishReply::Completed(response)
+        });
+        let seen = Rc::clone(&mock.seen_programs);
+        let file = Rc::new(RefCell::new(ProjectFile::default()));
+        mock.project_file = Some(file.clone());
+        let mut hello = hello_v2(&f.fingerprint, "/work/checkout", "g1", [45u8; 16], 1);
+        hello.label = Some("build/linux".into());
+        hello.profile = Profile::Exec;
+        let conn = MockConnection::connect_and_register(&f.provider, &hello, capnp_rpc::new_client(mock)).await.unwrap();
+        f.wait_online(true).await;
+
+        let operator = kaijutsu_client::connect_ssh(f.root.clone()).await.unwrap();
+        let (kj, _) = operator.bind_kernel().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap().context_id;
+        project_command(&kj, root, &["workspace", "project", "kaijutsu", "--execution", "build/linux",
+            "--export", "checkout", "--dir", "repo", "--env", "FIXTURE=shared"]).await;
+        let (lead, owner) = project_roles(&f, &kj, root).await;
+        let outsider = SupervisorSeat::named(&f, &kj, root, "outsider", "other-lead").await;
+        let visible = project_command(&lead.kj, lead.context, &["workspace", "list"]).await;
+        assert!(visible.data.unwrap().as_array().unwrap().contains(&json!("kaijutsu")));
+        let hidden = project_command(&outsider.kj, outsider.context, &["workspace", "list"]).await;
+        assert!(!hidden.stdout.contains("kaijutsu") && !hidden.data.unwrap().as_array().unwrap().contains(&json!("kaijutsu")));
+        for label in ["kaijutsu", "missing"] {
+            let show = ["workspace", "show", label].map(String::from);
+            let denied = outsider.kj.execute_kj_quiet(outsider.context, &show).await.unwrap();
+            assert_ne!(denied.exit_code, 0);
+            assert!(format!("{}{}", denied.stdout, denied.stderr).contains(&format!("'{label}' not found")));
+        }
+        let create = |name| ["context", "create", name, "--workspace", "kaijutsu"];
+        let builder = context_id_from_create_result(&project_command(&lead.kj, lead.context, &create("coder-sol")).await).unwrap();
+        let reviewer = context_id_from_create_result(&project_command(&lead.kj, lead.context, &create("reviewer-fixture")).await).unwrap();
+        assert_eq!(seen.borrow().as_slice(), ["pwd", "pwd", "pwd"]);
+        for (id, access) in [(builder, "writable"), (reviewer, "read_only")] {
+            let info = shell_env(&f.server, id, "kj context info .", None, false).await;
+            assert_eq!(info["status"], "done", "{info}");
+            assert_eq!(info["data"]["project"]["access"], access, "{info}");
+            assert_eq!(info["data"]["env_sources"]["FIXTURE"], "project");
+            assert_eq!(info["data"]["execution_rel_cwd"], "repo");
+        }
+        let read_tool = shell_env(&f.server, reviewer, "kj tool show read", None, false).await;
+        assert_eq!(read_tool["data"][0]["loaded"], true, "{read_tool}");
+        let shell_tool = shell_env(&f.server, reviewer, "kj tool show shell", None, false).await;
+        assert!(shell_tool["data"][0]["description"].as_str().unwrap().contains("kernel only"), "{shell_tool}");
+        let cd = shell_env(&f.server, builder, "cd src", None, false).await;
+        assert_eq!(cd["cwd"], "/work/checkout/repo/src", "{cd}");
+        let write = call_worker_tool(&f.server, builder, "builtin.file", "write",
+            json!({"path": "demo.txt", "content": "provider-only"})).await.unwrap();
+        assert!(!write.is_error, "{write:?}");
+        for (ctx, path) in [(reviewer, "src/demo.txt"), (builder, "demo.txt")] {
+            let read = call_worker_tool(&f.server, ctx, "builtin.file", "read", json!({"path": path})).await.unwrap();
+            assert!(!read.is_error && matches!(read.content.as_slice(), [ToolContent::Text(s)] if s.contains("provider-only")), "{read:?}");
+        }
+        for (name, args) in [
+            ("write", json!({"path": "src/demo.txt", "content": "no"})),
+            ("edit", json!({"path": "src/demo.txt", "old_string": "provider-only", "new_string": "no"})),
+        ] {
+            let err = call_worker_tool(&f.server, reviewer, "builtin.file", name, args).await.unwrap_err();
+            assert!(matches!(err, kaijutsu_kernel::mcp::McpError::CapabilityDenied { .. }), "{err:?}");
+        }
+        let err = call_shell_tool(&f.server, reviewer, "builtin.shell", "shell", "fixture-build", None, false).await.unwrap_err();
+        assert!(err.to_string().contains("project access"), "{err:?}");
+        assert_eq!(seen.borrow().as_slice(), ["pwd", "pwd", "pwd", "cd src"]);
+        let built = shell_env(&f.server, builder, "fixture-build", None, false).await;
+        assert_eq!(built["stdout"], "built on provider\n", "{built}");
+        // No repository or host git in this fixture. The installed guard must
+        // refuse a commit it cannot inspect before the provider sees a request.
+        let blocked = call_shell_tool(&f.server, builder, "builtin.shell", "shell",
+            "git commit -m 'fixture'", None, false).await.unwrap_err();
+        let why = refused_commit(Err(blocked));
+        assert!(why.contains("inspect") || why.contains("guarded") || why.contains("unavailable"), "{why}");
+        project_command(&kj, root, &["workspace", "revoke", "kaijutsu", "--root", &owner, "--use", "reviewer-fixture"]).await;
+        let err = call_worker_tool(&f.server, reviewer, "builtin.file", "read", json!({"path": "src/demo.txt"})).await.unwrap_err();
+        assert!(err.to_string().contains("project"), "{err:?}");
+        assert_eq!(file.borrow().calls, ["write", "read", "read"]);
+        assert_eq!(file.borrow().content, "provider-only");
+        let no_read = shell_env(&f.server, reviewer, "kj tool show read", None, false).await;
+        assert_eq!(no_read["status"], "rejected", "{no_read}");
+        let revoked = shell_env(&f.server, reviewer, "kj workspace list", None, false).await;
+        assert_eq!(revoked["status"], "done", "{revoked}");
+        assert!(!revoked["data"].as_array().unwrap().contains(&json!("kaijutsu")));
+        assert_eq!(seen.borrow().as_slice(), ["pwd", "pwd", "pwd", "cd src", "fixture-build"]);
+        let show = ["workspace", "show", "kaijutsu"];
+        let online = project_command(&lead.kj, lead.context, &show).await;
+        conn.disconnect().await;
+        f.wait_online(false).await;
+        let info = shell_env(&f.server, builder, "kj context info .", None, false).await;
+        assert_eq!(info["data"]["project"]["status"], "unavailable", "{info}");
+        let mut args = create("coder-sol").map(String::from).to_vec();
+        args.extend(["--name", "offline-worker"].map(String::from));
+        let denied = lead.kj.execute_kj_quiet(lead.context, &args).await.unwrap();
+        assert_ne!(denied.exit_code, 0);
+        assert!(format!("{}{}", denied.stdout, denied.stderr).contains("unavailable"), "{denied:?}");
+        assert!(f.server.kernel_db.lock().find_context_by_label("offline-worker").unwrap().is_none());
+        let no_edit = shell_env(&f.server, builder, "kj tool show edit", None, false).await;
+        assert_eq!(no_edit["status"], "rejected", "{no_edit}");
+        let notes = f.server.kernel.blocks().block_snapshots(reviewer).unwrap();
+        let orientation = notes.iter().find(|note| note.content.contains("Project: kaijutsu (read_only)"))
+            .expect("reviewer received a project orientation");
+        assert!(orientation.content.contains("Use read") && orientation.content.contains("standalone kj"),
+            "an exec export does not enable the reader's workspace shell: {}", orientation.content);
+        let offline = project_command(&lead.kj, lead.context, &show).await;
+        for (detail, status) in [(online, "available"), (offline, "unavailable")] {
+            assert!(detail.stdout.contains(status), "{detail:?}");
+            assert_eq!(detail.data.unwrap(), json!({"project": {
+                "label": "kaijutsu", "access": "member", "profile": "exec", "status": status,
+            }}));
+        }
+    });
+}
+
+struct GuardProject {
+    f: Fixture,
+    _operator: RpcClient,
+    kj: KernelHandle,
+    root: ContextId,
+    lead: SupervisorSeat,
+    owner: String,
+    worker: ContextId,
+    conn: MockConnection,
+    commit: Rc<RefCell<MockCommit>>,
+    raw: Rc<RefCell<Vec<String>>>,
+}
+
+impl GuardProject {
+    async fn start(pending: bool, legacy: bool) -> Self {
+        let commit_gate = if pending { "\nask = [\"git commit\"]\n" } else { "" };
+        let allow_commit = if pending { "" } else { ", \"git commit\"" };
+        let gate = format!("{SUPERVISOR_GATE}\n[character.coder-sol]\nallow = [\"git add\", \"git merge\"{allow_commit}]\n{commit_gate}");
+        let f = Fixture::start_with_gate(None, &gate).await;
+        let commit = Rc::new(RefCell::new(MockCommit { legacy, revision: 1, ..MockCommit::default() }));
+        let staged = Rc::clone(&commit);
+        let mut mock = MockProvider::new(move |req| {
+            assert_eq!((req.workspace.as_str(), req.generation.as_str(), req.cwd.as_str()),
+                ("checkout", "g1", "repo"));
+            assert!(!req.background);
+            let outcome = match req.program.as_str() {
+                "pwd" => {
+                    assert!(req.read_only);
+                    ok_outcome("/work/checkout/repo\n", "repo")
+                }
+                COMMIT_ADD => {
+                    assert!(!req.read_only);
+                    staged.borrow_mut().staged = true;
+                    ok_outcome("staged note.txt\n", "repo")
+                }
+                COMMIT_MERGE => {
+                    assert!(!req.read_only);
+                    ok_outcome("fast-forwarded topic\n", "repo")
+                }
+                // Let the caller assert the ordinary RPC trace even if a commit comes here.
+                _ => ok_outcome("unexpected ordinary run\n", "repo"),
+            };
+            RunKaishReply::Completed(outcome)
+        });
+        mock.commit = Some(Rc::clone(&commit));
+        let raw = Rc::clone(&mock.seen_programs);
+        let mut hello = hello_v2(&f.fingerprint, "/work/checkout", "g1", [46u8; 16], 1);
+        hello.label = Some("build/linux".into());
+        hello.profile = Profile::Exec;
+        let conn = MockConnection::connect_and_register(&f.provider, &hello, capnp_rpc::new_client(mock)).await.unwrap();
+        f.wait_online(true).await;
+
+        let operator = kaijutsu_client::connect_ssh(f.root.clone()).await.unwrap();
+        let (kj, _) = operator.bind_kernel().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap().context_id;
+        project_command(&kj, root, &["workspace", "project", "kaijutsu", "--execution", "build/linux",
+            "--export", "checkout", "--dir", "repo"]).await;
+        let (lead, owner) = project_roles(&f, &kj, root).await;
+        let worker = context_id_from_create_result(&project_command(&lead.kj, lead.context, &[
+            "context", "create", "coder-sol", "--workspace", "kaijutsu",
+        ]).await).expect("place shipped coder on the project");
+
+        let added = shell_env(&f.server, worker, COMMIT_ADD, None, false).await;
+        assert_eq!(added["status"], "done", "{added}");
+        assert_eq!(added["stdout"], "staged note.txt\n", "{added}");
+        assert_eq!(raw.borrow().as_slice(), ["pwd", "pwd", COMMIT_ADD]);
+        Self { f, _operator: operator, kj, root, lead, owner, worker, conn, commit, raw }
+    }
+
+    async fn call(&self, command: &str, stdin: Option<&str>, background: bool) -> McpResult<KernelToolResult> {
+        call_shell_tool(&self.f.server, self.worker, ShellServer::INSTANCE, ShellServer::TOOL,
+            command, stdin, background).await
+    }
+
+    fn assert_commit_dispatch(&self, calls: &[CommitCall]) {
+        assert_eq!(self.raw.borrow().as_slice(), ["pwd", "pwd", COMMIT_ADD],
+            "commit must not be sent through ordinary runKaish");
+        let state = self.commit.borrow();
+        assert_eq!(state.calls.as_slice(), calls);
+        if calls.contains(&CommitCall::GuardedRun) {
+            assert!(state.inspected.is_some());
+            assert_eq!(state.submitted, state.inspected, "guarded run must carry the inspected fingerprint");
+        }
+    }
+
+    fn assert_commits(&self, calls: &[CommitCall], mutations: usize) {
+        self.assert_commit_dispatch(calls);
+        let state = self.commit.borrow();
+        assert_eq!(state.committed, mutations);
+        assert_eq!(state.staged, mutations == 0);
+    }
+
+    fn assert_no_ask(&self) {
+        assert!(self.f.server.kernel_db.lock().list_pending_asks().unwrap().is_empty());
+    }
+
+    async fn pending(&self) -> String {
+        let err = self.call(COMMIT_COMMAND, None, false).await.expect_err("expected a pending commit");
+        assert!(err.is_refusal(kaijutsu_types::RefusalKind::Pending), "{err:?}");
+        assert_commit_private(&format!("{err:?}"));
+        self.assert_commits(&[CommitCall::Inspect], 0);
+        let server = &self.f.server;
+        let ask = {
+            let mut asks = server.kernel_db.lock().list_pending_asks().unwrap();
+            assert_eq!(asks.len(), 1);
+            asks.pop().unwrap()
+        };
+        assert_eq!(ask.exec_source.as_deref(), Some(COMMIT_COMMAND));
+        assert!(server.kernel_db.lock().ask_env(&ask.request_id).unwrap().iter()
+            .all(|row| row.value.as_deref().is_none_or(|value| !value.contains(DIFF_CANARY))),
+            "do not persist inspection evidence in the ask");
+        if server.kernel.shell_operations().get_by_ask(&ask.request_id, self.worker).unwrap().is_none() {
+            // The native broker call does not publish the model's waiting pair.
+            // Link the pair the approval worker would normally settle.
+            use kaijutsu_types::{PrincipalId, Status, ToolKind};
+            let documents = &server.documents;
+            let after = documents.last_block_id(self.worker);
+            let actor = ask.actor_id.as_deref().and_then(PrincipalId::try_from_slice).unwrap();
+            let input = documents.insert_tool_call_as(self.worker, None, after.as_ref(), "shell",
+                json!({ "code": COMMIT_COMMAND }), Some(ToolKind::Shell), Some(actor), None, None).unwrap();
+            let output = documents.insert_tool_result_as(self.worker, &input, Some(&input), "", Status::Done,
+                None, Some(ToolKind::Shell), Some(PrincipalId::system()), None).unwrap();
+            documents.set_status(self.worker, &input, Status::Waiting).unwrap();
+            documents.set_status(self.worker, &output, Status::Waiting).unwrap();
+            server.kernel_db.lock().link_ask_blocks(&ask.request_id, &input, &output,
+                kaijutsu_kernel::PairOwner::Session).unwrap();
+        }
+        ask.request_id
+    }
+
+    async fn allow_and_settle(&self, ask: &str) -> kaijutsu_types::shell_envelope::ShellEnvelope {
+        let operations = self.f.server.kernel.shell_operations();
+        let original = operations.get_by_ask(ask, self.worker).unwrap().expect("waiting commit receipt");
+        assert!(original.completed_at.is_none());
+        project_command(&self.lead.kj, self.lead.context, &["ledger", "allow", ask]).await;
+        let settled = timeout(WAIT, async {
+            loop {
+                let state = operations.get_by_ask(ask, self.worker).unwrap().unwrap();
+                if state.completed_at.is_some() {
+                    break state;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("approved commit must settle");
+        assert_eq!(settled.receipt.operation_id, original.receipt.operation_id);
+        self.assert_no_ask();
+        let envelope = settled.envelope.expect("terminal commit envelope");
+        assert_commit_private(&format!("{envelope:?}"));
+        envelope
+    }
+}
+
+fn assert_commit_private(output: &str) {
+    assert!(!output.contains(DIFF_CANARY) && !output.contains(&fixture_credential()),
+        "the caller must not see inspection data");
+}
+
+fn refused_commit(result: McpResult<KernelToolResult>) -> String {
+    let reason = match result {
+        Err(err) => {
+            assert!(!err.is_refusal(kaijutsu_types::RefusalKind::Pending), "{err:?}");
+            err.to_string()
+        }
+        Ok(result) => {
+            assert!(result.is_error, "expected a commit refusal");
+            format!("{result:?}")
+        }
+    };
+    assert_commit_private(&reason);
+    reason.to_ascii_lowercase()
+}
+
+#[test]
+fn project_coder_runs_only_checked_commits() {
+    run_local(|| async {
+        let p = GuardProject::start(false, false).await;
+        let committed = p.call(COMMIT_COMMAND, None, false).await;
+        p.assert_commits(&[CommitCall::Inspect, CommitCall::GuardedRun], 1);
+        let result = committed.expect("a clean staged commit must run through the checked provider path");
+        assert_commit_private(&format!("{result:?}"));
+        let [ToolContent::Json(envelope)] = result.content.as_slice() else { panic!("{result:?}") };
+        assert_eq!(envelope["status"], "done", "{envelope}");
+        assert_eq!(envelope["stdout"], COMMIT_DONE, "{envelope}");
+        let merged = shell_env(&p.f.server, p.worker, COMMIT_MERGE, None, false).await;
+        assert_eq!(merged["stdout"], "fast-forwarded topic\n", "{merged}");
+        assert_eq!(p.raw.borrow().as_slice(), ["pwd", "pwd", COMMIT_ADD, COMMIT_MERGE]);
+        assert_eq!(p.commit.borrow().calls, [CommitCall::Inspect, CommitCall::GuardedRun]);
+        p.conn.disconnect().await;
+    });
+}
+
+#[test]
+fn project_coder_commit_denies_bad_evidence_privately() {
+    run_local(|| async {
+        let p = GuardProject::start(false, false).await;
+        for evidence in [EvidenceCase::Credential, EvidenceCase::Oversize, EvidenceCase::Malformed] {
+            p.commit.borrow_mut().evidence = evidence;
+            let rejected = p.call(COMMIT_COMMAND, None, false).await;
+            p.assert_commits(&[CommitCall::Inspect], 0);
+            let why = refused_commit(rejected);
+            if matches!(evidence, EvidenceCase::Credential) {
+                assert!(why.contains("credential") || why.contains("token"), "{why}");
+            }
+            p.assert_no_ask();
+            p.commit.borrow_mut().calls.clear();
+        }
+        p.conn.disconnect().await;
+    });
+}
+
+#[test]
+fn project_coder_rejects_unsupported_commit_inputs() {
+    run_local(|| async {
+        let p = GuardProject::start(false, false).await;
+        for (command, stdin, background) in [
+            ("git commit -F 'message.txt'", None, false),
+            ("git commit -am 'update note'", None, false),
+            ("git commit -m 'update note' -- 'note.txt'", None, false),
+            ("git commit --no-verify -m 'update note'", None, false),
+            ("timeout -- 30 git commit -m 'update note'", None, false),
+            (COMMIT_COMMAND, Some("unexpected input"), false),
+            (COMMIT_COMMAND, None, true),
+        ] {
+            let rejected = p.call(command, stdin, background).await;
+            p.assert_commits(&[], 0);
+            refused_commit(rejected);
+            p.assert_no_ask();
+        }
+        p.conn.disconnect().await;
+    });
+}
+
+#[test]
+fn project_coder_commit_refuses_legacy_provider() {
+    run_local(|| async {
+        let p = GuardProject::start(false, true).await;
+        let rejected = p.call(COMMIT_COMMAND, None, false).await;
+        p.assert_commits(&[CommitCall::Inspect], 0);
+        let why = refused_commit(rejected);
+        assert!(why.contains("inspect") || why.contains("guarded") || why.contains("unavailable"), "{why}");
+        assert!(!why.contains("legacy fixture"), "unimplemented RPC exposed its private diagnostic");
+        p.assert_no_ask();
+        p.conn.disconnect().await;
+    });
+}
+
+#[test]
+fn project_coder_commit_refuses_missing_provider() {
+    run_local(|| async {
+        let p = GuardProject::start(false, false).await;
+        p.conn.disconnect().await;
+        p.f.wait_online(false).await;
+        let rejected = call_shell_tool(&p.f.server, p.worker, ShellServer::INSTANCE, ShellServer::TOOL,
+            COMMIT_COMMAND, None, false).await;
+        let why = refused_commit(rejected);
+        assert!(why.contains("unavailable") || why.contains("offline"), "{why}");
+        assert_eq!(p.raw.borrow().as_slice(), ["pwd", "pwd", COMMIT_ADD]);
+        let state = p.commit.borrow();
+        assert!(state.calls.is_empty() && state.staged && state.committed == 0);
+        assert!(p.f.server.kernel_db.lock().list_pending_asks().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn project_coder_direct_commit_rejects_changed_state() {
+    run_local(|| async {
+        let p = GuardProject::start(false, false).await;
+        p.commit.borrow_mut().change_on_inspection = true;
+        let rejected = p.call(COMMIT_COMMAND, None, false).await;
+        p.assert_commits(&[CommitCall::Inspect, CommitCall::GuardedRun], 0);
+        let why = refused_commit(rejected);
+        assert!(why.contains("changed") || why.contains("stale"), "{why}");
+        p.assert_no_ask();
+        p.conn.disconnect().await;
+    });
+}
+
+#[test]
+fn project_coder_pending_commit_runs_once() {
+    run_local(|| async {
+        let p = GuardProject::start(true, false).await;
+        let ask = p.pending().await;
+        let settled = p.allow_and_settle(&ask).await;
+        p.assert_commits(&[CommitCall::Inspect, CommitCall::GuardedRun], 1);
+        assert_eq!(settled.exit_code, Some(0), "{settled:?}");
+        assert_eq!(settled.stdout, COMMIT_DONE);
+        p.conn.disconnect().await;
+    });
+}
+
+async fn assert_pending_commit_completion_error(completion: CommitCompletion, stdout: &str, stderr: &str) {
+    let p = GuardProject::start(true, false).await;
+    let ask = p.pending().await;
+    p.commit.borrow_mut().completion = completion;
+    let settled = p.allow_and_settle(&ask).await;
+    let calls = &[CommitCall::Inspect, CommitCall::GuardedRun];
+    if matches!(completion, CommitCompletion::PublishedWithError) {
+        p.assert_commits(calls, 1);
+    } else {
+        // The absence of a confirmed ref update is not proof it did not happen.
+        p.assert_commit_dispatch(calls);
+    }
+    assert_eq!(settled.status, kaijutsu_types::shell_envelope::ShellStatus::Error);
+    assert_eq!(settled.exit_code, Some(1));
+    assert!(settled.error.is_none(), "a completed run is not a dispatch refusal");
+    assert_eq!(settled.stdout, stdout);
+    assert_eq!(settled.stderr, stderr);
+    p.conn.disconnect().await;
+}
+
+#[test]
+fn project_coder_pending_commit_preserves_uncertain_publication() {
+    run_local(|| async {
+        assert_pending_commit_completion_error(CommitCompletion::Uncertain, "", UNCERTAIN_COMMIT_STDERR).await;
+    });
+}
+
+#[test]
+fn project_coder_pending_commit_preserves_confirmed_publication_with_error() {
+    run_local(|| async {
+        assert_pending_commit_completion_error(CommitCompletion::PublishedWithError,
+            CONFIRMED_COMMIT_STDOUT, CONFIRMED_COMMIT_STDERR).await;
+    });
+}
+
+#[test]
+fn project_coder_pending_commit_rejects_changed_state() {
+    run_local(|| async {
+        let p = GuardProject::start(true, false).await;
+        let ask = p.pending().await;
+        p.commit.borrow_mut().revision += 1;
+        let settled = p.allow_and_settle(&ask).await;
+        p.assert_commits(&[CommitCall::Inspect, CommitCall::GuardedRun], 0);
+        assert!(settled.is_error() && settled.exit_code.is_none(), "{settled:?}");
+        let reason = settled.error.as_deref().expect("stale commit rejection must explain why it did not run");
+        assert!(reason.contains("changed") || reason.contains("stale"), "{reason}");
+        p.conn.disconnect().await;
+    });
+}
+
+#[test]
+fn project_coder_pending_commit_respects_grant_revocation() {
+    run_local(|| async {
+        let p = GuardProject::start(true, false).await;
+        let ask = p.pending().await;
+        project_command(&p.kj, p.root, &["workspace", "revoke", "kaijutsu", "--root", &p.owner,
+            "--use", "coder-sol"]).await;
+        let settled = p.allow_and_settle(&ask).await;
+        p.assert_commits(&[CommitCall::Inspect], 0);
+        assert!(settled.is_error() && settled.exit_code.is_none(), "{settled:?}");
+        let reason = settled.error.as_deref().expect("revoked commit rejection must explain why it did not run");
+        assert!(reason.contains("project") || reason.contains("grant"), "{reason}");
+        p.conn.disconnect().await;
+    });
 }
 
 #[test]
@@ -1579,12 +2624,35 @@ fn read_run_req(reader: kaishd_capnp::run_kaish_request::Reader<'_>) -> RunKaish
         cwd: reader.get_cwd().unwrap().to_str().unwrap().to_string(),
         program: reader.get_program().unwrap().to_str().unwrap().to_string(),
         stdin,
-        env: Vec::new(),
+        env: reader.get_env().unwrap().iter().map(|var| kaijutsu_types::kaishd::EnvVar {
+            name: var.get_name().unwrap().to_str().unwrap().into(),
+            value: var.get_value().unwrap().to_str().unwrap().into(),
+        }).collect(),
         timeout_ms: reader.get_timeout_ms(),
         output_limit_bytes: reader.get_output_limit_bytes(),
         read_only: reader.get_read_only(),
         background: reader.get_background(),
     }
+}
+
+fn read_commit_req(reader: kaishd_capnp::commit_request::Reader<'_>) -> CommitRequest {
+    let strings = |list: capnp::text_list::Reader<'_>| {
+        list.iter().map(|s| s.unwrap().to_str().unwrap().to_owned()).collect()
+    };
+    CommitRequest {
+        run: read_run_req(reader.get_run().unwrap()),
+        dirs: strings(reader.get_dirs().unwrap()),
+        messages: strings(reader.get_messages().unwrap()),
+    }
+}
+
+fn assert_commit_request(req: &CommitRequest) {
+    assert_eq!((req.run.workspace.as_str(), req.run.generation.as_str(), req.run.cwd.as_str()),
+        ("checkout", "g1", "repo"));
+    assert!(!req.run.read_only && !req.run.background && req.run.stdin.is_none());
+    assert_eq!(req.run.program, COMMIT_COMMAND);
+    assert!(req.dirs.is_empty());
+    assert_eq!(req.messages.as_slice(), ["update note"]);
 }
 
 fn write_reject(mut builder: kaishd_capnp::reject::Builder<'_>, rej: &Reject) {

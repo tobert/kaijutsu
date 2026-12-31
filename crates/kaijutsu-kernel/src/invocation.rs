@@ -534,6 +534,13 @@ impl Invocation {
         self
     }
 
+    /// The turn whose foreground model shell is running this command.
+    /// A bound model request alone does not prove how its shell was invoked.
+    pub(crate) fn foreground_shell_turn(&self) -> Option<(ContextId, TurnId)> {
+        let origin = self.shell_origin.as_ref()?;
+        origin.matches(self).then_some((origin.context, origin.turn))
+    }
+
     /// The ToolCall block pinned on the original model request, if any.
     pub(crate) fn request_origin_tool_call(&self) -> Option<BlockId> {
         self.request_origin()?;
@@ -676,6 +683,42 @@ mod tests {
             .with_actor(who.performer, who.reviewer);
         direct.bind_turn(turn, Some(7));
         assert_eq!(direct.request_origin(), Some((who.context, turn, 7)));
+    }
+
+    #[test]
+    fn foreground_shell_turn_requires_a_matching_shell_origin() {
+        let who = identity();
+        let turn = TurnId::new();
+        let call = BlockId::new(who.context, who.performer, 1);
+        let mut direct = Invocation::new(who.requester, Some(who.context), who.session)
+            .with_actor(who.performer, who.reviewer);
+        direct.tool_call = Some(call);
+        direct.bind_turn(turn, Some(7));
+        assert_eq!(direct.request_origin(), Some((who.context, turn, 7)));
+        assert_eq!(direct.foreground_shell_turn(), None);
+
+        let origin = direct.bound_shell_origin().unwrap();
+        let bound_shell = direct.with_shell_origin(Some(origin.clone()));
+        assert_eq!(bound_shell.foreground_shell_turn(), Some((who.context, turn)));
+        assert_eq!(bound_shell.issuing_epoch(), Some(7));
+        let vars = bound_shell.shell_vars();
+        let local_shell = Invocation::from_shell(&who, Some(who.context), |name| vars.get(name).cloned()).unwrap();
+        assert_eq!(local_shell.foreground_shell_turn(), None);
+        let local_shell = local_shell.with_shell_origin(Some(origin));
+        assert_eq!(local_shell.foreground_shell_turn(), Some((who.context, turn)));
+        assert_eq!(local_shell.issuing_epoch(), None);
+
+        for changed in [
+            Invocation { principal_id: PrincipalId::new(), ..bound_shell.clone() },
+            Invocation { session_id: SessionId::new(), ..bound_shell.clone() },
+            Invocation { actor_id: PrincipalId::new(), ..bound_shell.clone() },
+            Invocation { reviewer_id: None, ..bound_shell.clone() },
+            Invocation { context_id: Some(ContextId::new()), ..bound_shell.clone() },
+            Invocation { turn: Some(TurnId::new()), ..bound_shell.clone() },
+            Invocation { tool_call: Some(BlockId::new(who.context, who.performer, 2)), ..bound_shell.clone() },
+        ] {
+            assert_eq!(changed.foreground_shell_turn(), None);
+        }
     }
 
     #[test]

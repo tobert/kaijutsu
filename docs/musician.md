@@ -3,6 +3,23 @@
 Design notes and shipped building blocks for musical performers playing on a
 shared `hyoushigi` pulse ([time.md](time.md), [board.md](board.md#musician-notes-and-track-handoffs)).
 
+## Lead a rehearsal
+
+Start with `kj skill read 'house-band'` for a chart the players bring, or
+try one of the two games built around *Half a Pedal*:
+
+- `kj skill read 'second-knock'` gives the leader two takes of a duet.
+  Publish one take at a time. Ask the players to find the change.
+- `kj skill read 'pass-eight'` gives four soloists eight bars each. The
+  backing has three simultaneous parts for `kj audio render`, not three
+  tunes to put on a stand.
+
+Read the guides away from the audience. Tool results can appear in the
+[Android](android.md) feed. The guides use `text` fences so reading one
+won't replace the score. To show a take, copy only that tune into an `abc`
+fence in a new message. A skill read neither starts [playback](audio-io.md)
+nor grants permission to record.
+
 ## Shipped building blocks
 
 - **Musician rc (`assets/defaults/rc/musician/`):** `create/S05-chair.kai`

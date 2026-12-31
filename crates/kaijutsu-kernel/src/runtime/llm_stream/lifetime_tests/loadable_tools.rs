@@ -184,6 +184,45 @@ async fn the_system_prompt_names_the_bound_instances() {
     assert!(situation.contains("<loadable-tools") && situation.ends_with("</situation>\n"), "{situation}");
 }
 
+#[tokio::test]
+async fn provider_gets_the_performers_project_only_while_admitted() {
+    use crate::kernel_db::{ProjectAction, ProjectSelector, WorkspaceRow};
+    use crate::kj::test_helpers::{register_context, root_character};
+    let rig = rig("").await;
+    rig.bind(&[shell()]).await;
+    load(&rig.kernel, rig.context, "builtin.shell", &["shell"]);
+    let root = root_character(&rig.dispatcher);
+    let console = register_context(&rig.dispatcher, Some("owner"), None, root);
+    let owner = {
+        let db = rig.kernel.kernel_db().lock();
+        db.assign_test_review(console, Some(root), None).unwrap();
+        let supervisor = db.supervisor_of(rig.context).unwrap().unwrap();
+        db.set_context_supervisor(supervisor, Some(console)).unwrap();
+        let owner = db.get_character(root).unwrap().unwrap().name;
+        let worker = db.context_holder(rig.context).unwrap().unwrap();
+        assert_ne!(worker, rig.requester);
+        db.create_workspace_project(&WorkspaceRow {
+            workspace_id: kaijutsu_types::WorkspaceId::new(), label: "design".into(), description: None,
+            created_at: 0, created_by: root, archived_at: None,
+        }, None, "", &Default::default()).unwrap();
+        for name in ["reviewer", "performer"] {
+            db.change_workspace_project_use("design", &owner, name, Some(0)).unwrap();
+        }
+        db.change_workspace_project_placement("design", &owner, "reviewer", "performer", true).unwrap();
+        let project = db.resolve_project(ProjectSelector::Label("design"), ProjectAction::Place { supervisor, worker }).unwrap().unwrap();
+        db.in_transaction(|db| db.admit_project(rig.context, &project)).unwrap();
+        db.change_workspace_project_use("design", &owner, "reviewer", None).unwrap();
+        owner
+    };
+    let sent = rig.system().await;
+    let line = sent.lines().find(|line| line.contains("<project ")).expect("worker membership in the provider request");
+    assert!(line.contains("label=\"design\"") && line.contains("status=\"board_only\"") && line.contains("access=\"member\""), "{line}");
+    assert!(!line.contains("cwd=") && !line.contains("profile="), "{line}");
+    rig.kernel.kernel_db().lock().change_workspace_project_use("design", &owner, "performer", None).unwrap();
+    let after = rig.system().await;
+    assert!(!after.contains("<project "), "{after}");
+}
+
 /// Loading a tool, and a server arriving or leaving, do not change the line:
 /// it is part of the cached prompt prefix.
 #[tokio::test]

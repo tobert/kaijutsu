@@ -13,16 +13,17 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use kaijutsu_types::kaishd::{
+    CommitFingerprint, CommitRequest, InspectCommitReply,
     FileEditReply, FileEditRequest, FileReadReply, FileReadRequest, FileWriteReply,
     FileWriteRequest, Hello, MAX_ARTIFACT_CHUNK_BYTES, MAX_ARTIFACT_STAGE_BYTES,
-    MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState, Profile, ReadArtifactReply,
+    MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState, Profile, ReadArtifactReply, Reject,
     ReadArtifactRequest, RunKaishReply, RunKaishRequest, valid_label, valid_provider_label,
 };
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Durable provider binding stored on a context in `context_execution`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Binding {
     pub provider: String,
     pub workspace: String,
@@ -54,6 +55,15 @@ pub enum ProviderCommand {
     RunKaish {
         request: RunKaishRequest,
         reply: oneshot::Sender<Result<RunKaishReply, String>>,
+    },
+    InspectCommit {
+        request: CommitRequest,
+        reply: oneshot::Sender<Result<InspectCommitReply, RunError>>,
+    },
+    RunGuardedCommit {
+        request: CommitRequest,
+        expected_fingerprint: CommitFingerprint,
+        reply: oneshot::Sender<Result<RunKaishReply, RunError>>,
     },
     QueryStatus {
         op_ids: Vec<String>,
@@ -152,10 +162,17 @@ struct LastDetached {
     revoked: bool,
 }
 
+struct ExportBaseline {
+    root: String,
+    profile: Profile,
+}
+
 struct RegistryInner {
     next_attach_id: u64,
     sessions: HashMap<String, SessionEntry>,
     last_detached: HashMap<String, LastDetached>,
+    // Keep the first accepted configuration even after detach or another generation's attachment.
+    accepted_exports: HashMap<Binding, ExportBaseline>,
 }
 
 impl Default for RegistryInner {
@@ -164,6 +181,7 @@ impl Default for RegistryInner {
             next_attach_id: 0,
             sessions: HashMap::new(),
             last_detached: HashMap::new(),
+            accepted_exports: HashMap::new(),
         }
     }
 }
@@ -294,7 +312,7 @@ impl Registry {
                     {
                         return Err("same boot_id cannot change workspace or generation".into());
                     }
-                    let (info, rx) = insert_session(&mut inner, new_binding.clone(), &hello);
+                    let (info, rx) = insert_session(&mut inner, new_binding.clone(), &hello)?;
                     let notice = ReconcileNotice::BounceReconnected {
                         binding: info.binding.clone(),
                         boot_id: info.boot_id,
@@ -316,8 +334,8 @@ impl Registry {
                 }
             } else {
                 // No currently connected session. Check if a prior session detached recently.
-                let prior = inner.last_detached.remove(&new_binding.provider);
-                let (info, rx) = insert_session(&mut inner, new_binding.clone(), &hello);
+                let (info, rx) = insert_session(&mut inner, new_binding.clone(), &hello)?;
+                let prior = inner.last_detached.remove(&info.binding.provider);
                 let notice = match prior {
                     Some(prev) if prev.boot_id == info.boot_id => {
                         let _ = self.events.send(ProviderEvent::Reconnected {
@@ -376,7 +394,7 @@ impl Registry {
                         );
                     }
                 }
-                let (info, rx) = insert_session(&mut inner, new_binding, &hello);
+                let (info, rx) = insert_session(&mut inner, new_binding, &hello)?;
                 inner.last_detached.remove(&info.binding.provider);
                 drop(inner);
 
@@ -475,6 +493,51 @@ impl Registry {
         self.info_for_binding(binding).is_some()
     }
 
+    /// Check the pinned export and initial directory on the provider before placement.
+    /// Call without the database lock. This is not an admission check or a lease;
+    /// callers still recheck project admission and revision before committing.
+    pub(crate) async fn validate_project_cwd(
+        &self,
+        binding: &Binding,
+        accepted_root: &str,
+        accepted_profile: Profile,
+        start_rel_cwd: &str,
+    ) -> Result<(), String> {
+        let cwd = kaijutsu_types::kaishd::normalize_rel_cwd(start_rel_cwd)?;
+        let info = self.info_for_binding(binding)
+            .ok_or_else(|| "project export unavailable or generation mismatch".to_string())?;
+        if info.workspace_root != accepted_root || info.profile != accepted_profile {
+            return Err("project export root or profile no longer matches the accepted configuration".into());
+        }
+
+        // The registry admits only that root and profile for this exact binding.
+        // The daemon checks cwd against its mounts before running the fixed builtin.
+        let request = RunKaishRequest {
+            op_id: uuid::Uuid::now_v7().to_string(),
+            workspace: binding.workspace.clone(),
+            generation: binding.generation.clone(),
+            cwd: cwd.clone(),
+            program: "pwd".into(),
+            stdin: None,
+            env: Vec::new(),
+            timeout_ms: 2_000,
+            output_limit_bytes: 4_096,
+            read_only: true,
+            background: false,
+        };
+        let reply = tokio::time::timeout(Duration::from_secs(3), self.run_kaish(binding, request))
+            .await
+            .map_err(|_| "project directory validation timed out".to_string())?
+            .map_err(|err| format!("could not validate project directory: {err}"))?;
+        match reply {
+            RunKaishReply::Completed(outcome) if outcome.exit_code == 0
+                && outcome.termination == kaijutsu_types::kaishd::Termination::Normal
+                && outcome.cwd == cwd => Ok(()),
+            RunKaishReply::Completed(_) => Err("provider did not confirm the project directory".into()),
+            RunKaishReply::Rejected(reject) => Err(format!("provider refused the project directory: {}", reject.message)),
+        }
+    }
+
     /// Record a keepalive ping result for an attached `kaijutsu-kaishd` provider.
     pub fn record_heartbeat(&self, provider: &str, attach_id: u64, rtt_ms: Option<u64>, ok: bool) {
         let now = kaijutsu_types::now_millis();
@@ -534,38 +597,127 @@ impl Registry {
         binding: &Binding,
         request: RunKaishRequest,
     ) -> Result<RunKaishReply, RunError> {
-        // Subscribe to bounce/restart events BEFORE dispatching so we never miss a fast bounce.
-        let mut events_rx = self.events.subscribe();
+        self.queue_kaish(binding, request, None)?.await
+    }
 
-        let (info, tx) = self.lookup_sender(binding).ok_or_else(|| {
-            RunError::Unavailable("execution environment unavailable or generation mismatch".into())
-        })?;
-        let boot_id = info.boot_id;
+    /// Enqueue before returning so the caller can order a launch against
+    /// revocation. Only the reply and bounce recovery need an async wait.
+    pub(crate) fn queue_kaish<'a>(
+        &'a self,
+        binding: &Binding,
+        request: RunKaishRequest,
+        expected: Option<(&str, Profile)>,
+    ) -> Result<impl Future<Output = Result<RunKaishReply, RunError>> + use<'a>, RunError> {
+        let events_rx = self.events.subscribe();
         let op_id = request.op_id.clone();
-
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.try_send(ProviderCommand::RunKaish {
-            request,
-            reply: reply_tx,
-        })
-        .map_err(|_| RunError::Unavailable("execution provider unavailable or busy".into()))?;
-
-        // Arm CancelOnDrop right after dispatch succeeds.
-        let mut cancel_guard = CancelOnDrop {
-            registry: self,
-            binding: binding.clone(),
-            op_id: op_id.clone(),
-            armed: true,
+        let (info, reply_rx) = self.queue_command(binding, expected, None, |reply| {
+            ProviderCommand::RunKaish { request, reply }
+        })?;
+        let cancel_guard = CancelOnDrop { registry: self, binding: binding.clone(), op_id, boot_id: None, armed: true };
+        let reply = async move {
+            reply_rx.await
+                .map_err(|_| RunError::StreamClosed("operation connection closed".into()))?
+                .map_err(RunError::StreamClosed)
         };
+        Ok(self.receive_kaish(info, events_rx, reply, cancel_guard))
+    }
 
+    /// Queue ephemeral inspection and pin the boot that produced the evidence.
+    pub(crate) fn queue_inspect_commit(
+        &self,
+        binding: &Binding,
+        request: CommitRequest,
+        expected: Option<(&str, Profile)>,
+    ) -> Result<([u8; 16], impl Future<Output = Result<InspectCommitReply, RunError>> + use<>), RunError> {
+        request.validate().map_err(RunError::Unavailable)?;
+        let (info, reply_rx) = self.queue_command(binding, expected, None, |reply| {
+            ProviderCommand::InspectCommit { request, reply }
+        })?;
+        Ok((info.boot_id, async move {
+            let mut result = tokio::time::timeout(Duration::from_secs(15), reply_rx)
+                .await
+                .map_err(|_| RunError::Unavailable("guarded commit inspection timed out".into()))?
+                .map_err(|_| RunError::Unavailable("provider disconnected during guarded commit inspection".into()))??;
+            match &mut result {
+                InspectCommitReply::Inspected(evidence) => evidence.validate().map_err(RunError::Unavailable)?,
+                InspectCommitReply::Rejected(reject) => reject.message = reject.reason.guarded_commit_message(true).into(),
+            }
+            Ok(result)
+        }))
+    }
+
+    pub(crate) fn queue_guarded_commit<'a>(
+        &'a self,
+        binding: &Binding,
+        request: CommitRequest,
+        expected: Option<(&str, Profile)>,
+        boot_id: [u8; 16],
+        fingerprint: CommitFingerprint,
+    ) -> Result<impl Future<Output = Result<RunKaishReply, RunError>> + use<'a>, RunError> {
+        request.validate().map_err(RunError::Unavailable)?;
+        fingerprint.validate().map_err(RunError::Unavailable)?;
+        let events_rx = self.events.subscribe();
+        let op_id = request.run.op_id.clone();
+        let (info, reply_rx) = self.queue_command(binding, expected, Some(boot_id), |reply| {
+            ProviderCommand::RunGuardedCommit { request, expected_fingerprint: fingerprint, reply }
+        })?;
+        let cancel_guard = CancelOnDrop { registry: self, binding: binding.clone(), op_id, boot_id: Some(boot_id), armed: true };
+        let reply = async move {
+            reply_rx.await.map_err(|_| RunError::StreamClosed("guarded commit connection closed".into()))?
+        };
+        Ok(self.receive_kaish(info, events_rx, reply, cancel_guard))
+    }
+
+    fn queue_command<T>(
+        &self,
+        binding: &Binding,
+        expected: Option<(&str, Profile)>,
+        boot_id: Option<[u8; 16]>,
+        command: impl FnOnce(oneshot::Sender<T>) -> ProviderCommand,
+    ) -> Result<(ProviderInfo, oneshot::Receiver<T>), RunError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let inner = self.inner.lock();
+        let entry = inner.sessions.get(&binding.provider)
+            .filter(|e| e.info.binding == *binding && !e.tx.is_closed())
+            .ok_or_else(|| RunError::Unavailable("execution environment unavailable or generation mismatch".into()))?;
+        if let Some((root, profile)) = expected
+            && (entry.info.workspace_root != root || entry.info.profile != profile)
+        {
+            return Err(RunError::Unavailable("the execution provider no longer matches the project export".into()));
+        }
+        if boot_id.is_some_and(|boot| boot != entry.info.boot_id) {
+            return Err(RunError::Unavailable("provider restarted since commit inspection; send the command again".into()));
+        }
+        entry.tx.try_send(command(reply_tx))
+            .map_err(|_| RunError::Unavailable("execution provider unavailable or busy".into()))?;
+        Ok((entry.info.clone(), reply_rx))
+    }
+
+    async fn receive_kaish(
+        &self,
+        info: ProviderInfo,
+        mut events_rx: broadcast::Receiver<ProviderEvent>,
+        reply: impl Future<Output = Result<RunKaishReply, RunError>>,
+        mut cancel_guard: CancelOnDrop<'_>,
+    ) -> Result<RunKaishReply, RunError> {
+        let binding = &info.binding;
+        let boot_id = info.boot_id;
+        let op_id = cancel_guard.op_id.clone();
+        let guarded = cancel_guard.boot_id.is_some();
         // Wait for direct reply from the original connection.
-        match reply_rx.await {
-            Ok(Ok(reply)) => {
+        match reply.await {
+            Ok(mut reply) => {
                 cancel_guard.disarm();
+                if guarded && let RunKaishReply::Rejected(reject) = &mut reply {
+                    redact_guarded_rejection(reject);
+                }
                 return Ok(reply);
             }
-            Ok(Err(transport_err)) => {
-                // Transport dropped or RPC failed after dispatch; check bounce/restart below.
+            Err(err @ RunError::Unavailable(_)) => {
+                cancel_guard.disarm();
+                return Err(err);
+            }
+            Err(transport_err) if !guarded => {
                 tracing::debug!(
                     target: "kaishd",
                     op_id = %op_id,
@@ -573,9 +725,7 @@ impl Registry {
                     "run_kaish transport failed; checking bounce recovery"
                 );
             }
-            Err(_) => {
-                // Original connection dropped before answering; check bounce/restart below.
-            }
+            Err(_) => {}
         }
 
         // Connection dropped mid-flight. Attempt same-boot_id bounce recovery.
@@ -593,13 +743,16 @@ impl Registry {
                 }
                 if cur_info.attach_id != last_attach {
                     last_attach = cur_info.attach_id;
-                    match await_op_on(&cur_tx, &op_id).await {
+                    match await_op_on(&cur_tx, &op_id, guarded).await {
                         Ok(OpStatusState::Completed(outcome)) => {
                             cancel_guard.disarm();
                             return Ok(RunKaishReply::Completed(outcome));
                         }
-                        Ok(OpStatusState::Rejected(rej)) => {
+                        Ok(OpStatusState::Rejected(mut rej)) => {
                             cancel_guard.disarm();
+                            if guarded {
+                                redact_guarded_rejection(&mut rej);
+                            }
                             return Ok(RunKaishReply::Rejected(rej));
                         }
                         Ok(OpStatusState::Unknown) => {
@@ -763,19 +916,7 @@ impl Registry {
         binding: &Binding,
         request: FileReadRequest,
     ) -> Result<FileReadReply, String> {
-        let (_, tx) = self
-            .lookup_sender(binding)
-            .ok_or_else(|| "execution environment unavailable or generation mismatch".to_string())?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.try_send(ProviderCommand::FileRead {
-            request,
-            reply: reply_tx,
-        })
-        .map_err(|_| "execution provider unavailable or busy".to_string())?;
-        tokio::time::timeout(Duration::from_secs(15), reply_rx)
-            .await
-            .map_err(|_| "remote file read timed out".to_string())?
-            .map_err(|_| "execution provider disconnected".to_string())?
+        self.queue_file_read(binding, request).await
     }
 
     /// Typed host-local anchored/substring file edit on the bound provider.
@@ -784,19 +925,7 @@ impl Registry {
         binding: &Binding,
         request: FileEditRequest,
     ) -> Result<FileEditReply, String> {
-        let (_, tx) = self
-            .lookup_sender(binding)
-            .ok_or_else(|| "execution environment unavailable or generation mismatch".to_string())?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.try_send(ProviderCommand::FileEdit {
-            request,
-            reply: reply_tx,
-        })
-        .map_err(|_| "execution provider unavailable or busy".to_string())?;
-        tokio::time::timeout(Duration::from_secs(15), reply_rx)
-            .await
-            .map_err(|_| "remote file edit timed out".to_string())?
-            .map_err(|_| "execution provider disconnected".to_string())?
+        self.queue_file_edit(binding, request).await
     }
 
     /// Typed host-local file write on the bound provider.
@@ -805,19 +934,49 @@ impl Registry {
         binding: &Binding,
         request: FileWriteRequest,
     ) -> Result<FileWriteReply, String> {
+        self.queue_file_write(binding, request).await
+    }
+
+    // Queue under the caller's live permission check; await only after releasing its lock.
+    pub(crate) fn queue_file_read(
+        &self,
+        binding: &Binding,
+        request: FileReadRequest,
+    ) -> impl Future<Output = Result<FileReadReply, String>> + use<> {
+        let queued = self.queue_file_command(binding, |reply| ProviderCommand::FileRead { request, reply });
+        wait_file_reply(queued, "remote file read timed out")
+    }
+
+    pub(crate) fn queue_file_edit(
+        &self,
+        binding: &Binding,
+        request: FileEditRequest,
+    ) -> impl Future<Output = Result<FileEditReply, String>> + use<> {
+        let queued = self.queue_file_command(binding, |reply| ProviderCommand::FileEdit { request, reply });
+        wait_file_reply(queued, "remote file edit timed out")
+    }
+
+    pub(crate) fn queue_file_write(
+        &self,
+        binding: &Binding,
+        request: FileWriteRequest,
+    ) -> impl Future<Output = Result<FileWriteReply, String>> + use<> {
+        let queued = self.queue_file_command(binding, |reply| ProviderCommand::FileWrite { request, reply });
+        wait_file_reply(queued, "remote file write timed out")
+    }
+
+    fn queue_file_command<T>(
+        &self,
+        binding: &Binding,
+        command: impl FnOnce(oneshot::Sender<Result<T, String>>) -> ProviderCommand,
+    ) -> Result<oneshot::Receiver<Result<T, String>>, String> {
         let (_, tx) = self
             .lookup_sender(binding)
             .ok_or_else(|| "execution environment unavailable or generation mismatch".to_string())?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.try_send(ProviderCommand::FileWrite {
-            request,
-            reply: reply_tx,
-        })
-        .map_err(|_| "execution provider unavailable or busy".to_string())?;
-        tokio::time::timeout(Duration::from_secs(15), reply_rx)
-            .await
-            .map_err(|_| "remote file write timed out".to_string())?
-            .map_err(|_| "execution provider disconnected".to_string())?
+        tx.try_send(command(reply_tx))
+            .map_err(|_| "execution provider unavailable or busy".to_string())?;
+        Ok(reply_rx)
     }
 
     /// Bounded chunk read of a regular workspace file on the bound provider.
@@ -1071,18 +1230,20 @@ impl Registry {
     }
 
     /// Non-blocking fire-and-forget cancel used by `CancelOnDrop`.
-    fn try_cancel_fire_and_forget(&self, binding: &Binding, op_id: String) {
-        if let Some((_, tx)) = self.lookup_sender(binding) {
-            let (reply, _) = oneshot::channel();
-            let _ = tx.try_send(ProviderCommand::Cancel { op_id, reply });
-        }
+    fn try_cancel_fire_and_forget(&self, binding: &Binding, op_id: String, boot_id: Option<[u8; 16]>) {
+        let _ = self.queue_command(binding, None, boot_id, |reply| ProviderCommand::Cancel { op_id, reply });
     }
+}
+
+fn redact_guarded_rejection(reject: &mut Reject) {
+    reject.message = reject.reason.guarded_commit_message(false).into();
 }
 
 struct CancelOnDrop<'a> {
     registry: &'a Registry,
     binding: Binding,
     op_id: String,
+    boot_id: Option<[u8; 16]>,
     armed: bool,
 }
 
@@ -1096,7 +1257,7 @@ impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.registry
-                .try_cancel_fire_and_forget(&self.binding, self.op_id.clone());
+                .try_cancel_fire_and_forget(&self.binding, self.op_id.clone(), self.boot_id);
         }
     }
 }
@@ -1133,7 +1294,21 @@ fn insert_session(
     inner: &mut RegistryInner,
     binding: Binding,
     hello: &Hello,
-) -> (ProviderInfo, mpsc::Receiver<ProviderCommand>) {
+) -> Result<(ProviderInfo, mpsc::Receiver<ProviderCommand>), String> {
+    if let Some(accepted) = inner.accepted_exports.get(&binding) {
+        if accepted.root != hello.workspace_root {
+            return Err("export root changed; configure a new generation before registering".into());
+        }
+        if accepted.profile != hello.profile {
+            return Err("export profile changed; configure a new generation before registering".into());
+        }
+    } else {
+        inner.accepted_exports.insert(binding.clone(), ExportBaseline {
+            root: hello.workspace_root.clone(),
+            profile: hello.profile,
+        });
+    }
+
     inner.next_attach_id += 1;
     let attach_id = inner.next_attach_id;
     let info = ProviderInfo {
@@ -1159,7 +1334,17 @@ fn insert_session(
             last_rtt_ms: None,
             healthy: true,
         });
-    (info, rx)
+    Ok((info, rx))
+}
+
+async fn wait_file_reply<T>(
+    queued: Result<oneshot::Receiver<Result<T, String>>, String>,
+    timeout_error: &'static str,
+) -> Result<T, String> {
+    tokio::time::timeout(Duration::from_secs(15), queued?)
+        .await
+        .map_err(|_| timeout_error.to_string())?
+        .map_err(|_| "execution provider disconnected".to_string())?
 }
 
 async fn probe_alive(tx: &mpsc::Sender<ProviderCommand>, timeout: Duration) -> bool {
@@ -1173,6 +1358,7 @@ async fn probe_alive(tx: &mpsc::Sender<ProviderCommand>, timeout: Duration) -> b
 async fn await_op_on(
     tx: &mpsc::Sender<ProviderCommand>,
     op_id: &str,
+    guarded: bool,
 ) -> Result<OpStatusState, String> {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.try_send(ProviderCommand::AwaitOp {
@@ -1183,6 +1369,9 @@ async fn await_op_on(
     let status = reply_rx
         .await
         .map_err(|_| "provider channel closed during awaitOp".to_string())??;
+    if guarded && status.op_id != op_id {
+        return Err("provider returned status for a different operation".into());
+    }
     Ok(status.state)
 }
 
@@ -1237,6 +1426,77 @@ mod tests {
             duration_us: 42,
             source_head: None,
         }
+    }
+
+    #[tokio::test]
+    async fn guarded_commit_pins_inspection_boot_and_recovers_without_relaunch() {
+        let registry = Registry::new();
+        let boot = [1; 16];
+        let (info, mut original) = registry
+            .register("key".into(), test_hello("key", "g1", boot, 1))
+            .await.unwrap();
+        let mut run = test_req("op-commit", "g1", "git commit -m 'fixture'");
+        run.read_only = false;
+        let req = CommitRequest { run, dirs: vec![], messages: vec!["fixture".into()] };
+        let fingerprint = CommitFingerprint { version: 1, digest: [3; 32] };
+        let (inspected_boot, inspection) = registry.queue_inspect_commit(&info.binding, req.clone(), None).unwrap();
+        assert_eq!(inspected_boot, boot);
+        let Ok(ProviderCommand::InspectCommit { request, reply }) = original.try_recv() else {
+            panic!("inspection must enqueue only its typed command");
+        };
+        assert_eq!(request, req);
+        let evidence = kaijutsu_types::kaishd::CommitEvidence {
+            fingerprint, added: "a\n".into(), message: "fixture\n".into(), remotes: String::new(),
+            author_email: "worker@example.org".into(), committer_email: "worker@example.org".into(),
+        };
+        let expected = InspectCommitReply::Inspected(evidence);
+        reply.send(Ok(expected.clone())).unwrap();
+        assert_eq!(inspection.await.unwrap(), expected);
+        assert!(original.try_recv().is_err());
+
+        let (_, mut replacement) = registry
+            .register("key".into(), test_hello("key", "g1", boot, 2))
+            .await.unwrap();
+        let stale = registry.queue_guarded_commit(&info.binding, req.clone(), None, [2; 16], fingerprint);
+        assert!(matches!(stale, Err(RunError::Unavailable(_))));
+        assert!(replacement.try_recv().is_err());
+        let launched = registry.queue_guarded_commit(&info.binding, req.clone(), None, inspected_boot, fingerprint).unwrap();
+        let Ok(ProviderCommand::RunGuardedCommit { request, expected_fingerprint, reply }) = replacement.try_recv() else {
+            panic!("launch must enqueue only its typed command");
+        };
+        assert_eq!(request, req);
+        assert_eq!(expected_fingerprint, fingerprint);
+        let (_, mut latest) = registry.register("key".into(), test_hello("key", "g1", boot, 3)).await.unwrap();
+        drop(reply);
+        tokio::pin!(launched);
+        let cmd = tokio::select! {
+            result = &mut launched => panic!("settled before provider status: {result:?}"),
+            cmd = latest.recv() => cmd,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("missing bounce recovery"),
+        };
+        let Some(ProviderCommand::AwaitOp { op_id, reply }) = cmd else {
+            panic!("same-boot bounce must query the original op only");
+        };
+        assert_eq!(op_id, "op-commit");
+        let outcome = ok_outcome("committed\n");
+        reply.send(Ok(OpStatus { op_id, state: OpStatusState::Completed(outcome.clone()) })).unwrap();
+        assert_eq!(launched.await.unwrap(), RunKaishReply::Completed(outcome));
+        assert!(latest.try_recv().is_err());
+
+        let mut next = req.clone();
+        next.run.op_id = "op-interrupted".into();
+        let interrupted = registry.queue_guarded_commit(&info.binding, next, None, inspected_boot, fingerprint).unwrap();
+        let Ok(ProviderCommand::RunGuardedCommit { reply: pending, .. }) = latest.try_recv() else {
+            panic!("expected an in-flight guarded run");
+        };
+        let current = registry.info_for_binding(&info.binding).unwrap();
+        assert!(registry.detach("key", current.attach_id, false));
+        let (_, mut restarted) = registry.register("key".into(), test_hello("key", "g1", [2; 16], 1)).await.unwrap();
+        drop(interrupted);
+        assert!(pending.is_closed());
+        let stale = registry.queue_guarded_commit(&info.binding, req, None, inspected_boot, fingerprint);
+        assert!(matches!(stale, Err(RunError::Unavailable(_))));
+        assert!(matches!(restarted.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
     #[tokio::test]
@@ -1348,6 +1608,156 @@ mod tests {
         // Prior in-flight op gets StreamClosed (Unknown), never re-run!
         let err = caller.await.unwrap().expect_err("crashed op must return StreamClosed");
         assert!(matches!(err, RunError::StreamClosed(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn restart_preserves_binding_but_new_generation_refuses_old_dispatch() {
+        let r = Registry::new();
+        let hello = |generation, boot| {
+            let mut hello = test_hello("key", generation, [boot; 16], 1);
+            hello.label = Some("build/linux".into());
+            hello
+        };
+        let (original, _cmds) = r.register("key".into(), hello("g1", 1)).await.unwrap();
+        assert!(r.detach("key", original.attach_id, false));
+
+        let (restarted, _cmds) = r.register("key".into(), hello("g1", 2)).await.unwrap();
+        assert_ne!(restarted.boot_id, original.boot_id);
+        assert_eq!(r.info_for_binding(&original.binding), Some(restarted.clone()));
+        assert!(r.detach("key", restarted.attach_id, false));
+
+        let (updated, mut cmds) = r.register("key".into(), hello("g2", 3)).await.unwrap();
+        assert_eq!(r.resolve("build/linux", "repo").unwrap(), updated.binding);
+        assert!(r.available(&updated.binding));
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            r.run_kaish(&original.binding, test_req("old-op", "g1", "pwd")),
+        )
+        .await
+        .expect("stale binding must be refused without waiting for a provider reply");
+        assert!(matches!(&result, Err(RunError::Unavailable(_))), "{result:?}");
+        assert!(matches!(cmds.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn restart_requires_new_generation_for_changed_export_root() {
+        let r = Registry::new();
+        let (original, _cmds) = r
+            .register("key".into(), test_hello("key", "g1", [1; 16], 1))
+            .await
+            .unwrap();
+        assert!(r.detach("key", original.attach_id, false));
+
+        let mut moved = test_hello("key", "g1", [2; 16], 1);
+        moved.workspace_root = "/work/replacement".into();
+        let result = r.register("key".into(), moved.clone()).await;
+        assert!(result.is_err(), "a new root must not register under the old generation");
+        assert!(!r.available(&original.binding));
+
+        moved.generation = "g2".into();
+        let (updated, _cmds) = r.register("key".into(), moved).await.unwrap();
+        assert!(r.available(&updated.binding));
+        assert!(!r.available(&original.binding));
+    }
+
+    #[tokio::test]
+    async fn bounce_refuses_changed_profile_without_replacing_the_attachment() {
+        let r = Registry::new();
+        let boot = [1; 16];
+        let (original, _cmds) = r
+            .register("key".into(), test_hello("key", "g1", boot, 1))
+            .await
+            .unwrap();
+        let mut changed = test_hello("key", "g1", boot, 2);
+        changed.profile = Profile::Exec;
+        let result = r.register("key".into(), changed).await;
+        assert!(result.is_err(), "a new profile must not register under the old generation");
+        assert_eq!(r.info_for_binding(&original.binding), Some(original));
+    }
+
+    #[tokio::test]
+    async fn project_cwd_probe_uses_a_bounded_read_only_pwd_and_checks_the_outcome() {
+        let r = Registry::new();
+        let mut hello = test_hello("key", "g1", [1; 16], 1);
+        hello.profile = Profile::Exec;
+        let (original, _cmds) = r.register("key".into(), hello.clone()).await.unwrap();
+        assert!(r.detach("key", original.attach_id, false));
+        hello.boot_id = [2; 16];
+        hello.label = Some("build/linux".into());
+        let (_, mut cmds) = r.register("key".into(), hello).await.unwrap();
+
+        let cwd = "team; docs/sub";
+        for (exit_code, returned_cwd, stdout, ok) in [
+            (0, cwd, "not a path\n", true),
+            (1, cwd, "/work/repo/team; docs/sub\n", false),
+            (0, "other", "/work/repo/team; docs/sub\n", false),
+            (0, "./team; docs/sub", "/work/repo/team; docs/sub\n", false),
+        ] {
+            let call = r.validate_project_cwd(
+                &original.binding,
+                &original.workspace_root,
+                original.profile,
+                "./team; docs//sub/",
+            );
+            tokio::pin!(call);
+            let cmd = tokio::select! {
+                result = &mut call => panic!("validation finished without a provider probe: {result:?}"),
+                cmd = cmds.recv() => cmd,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("provider probe was not sent"),
+            };
+            let Some(ProviderCommand::RunKaish { request, reply }) = cmd else {
+                panic!("expected a RunKaish probe");
+            };
+            assert_eq!(request.workspace, original.binding.workspace);
+            assert_eq!(request.generation, original.binding.generation);
+            assert_eq!(request.program, "pwd");
+            assert_eq!(request.cwd, cwd);
+            assert!(request.read_only && !request.background);
+            assert!(request.stdin.is_none() && request.env.is_empty());
+            assert!((1..=5_000).contains(&request.timeout_ms));
+            assert!((1..=4_096).contains(&request.output_limit_bytes));
+
+            let mut outcome = ok_outcome(stdout);
+            outcome.exit_code = exit_code;
+            outcome.cwd = returned_cwd.into();
+            reply.send(Ok(RunKaishReply::Completed(outcome))).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(2), &mut call)
+                .await
+                .expect("validation did not settle after the provider reply");
+            assert_eq!(result.is_ok(), ok, "exit={exit_code}, cwd={returned_cwd:?}: {result:?}");
+            assert!(matches!(cmds.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
+    }
+
+    #[tokio::test]
+    async fn project_cwd_probe_refuses_stale_bindings_and_invalid_paths_without_rpc() {
+        let r = Registry::new();
+        let (info, mut cmds) = r
+            .register("key".into(), test_hello("key", "g2", [1; 16], 1))
+            .await
+            .unwrap();
+        let mut stale = info.binding.clone();
+        stale.generation = "g1".into();
+        let binding = &info.binding;
+        let root = info.workspace_root.as_str();
+        let profile = info.profile;
+        for (binding, root, profile, cwd) in [
+            (&stale, root, profile, "src"),
+            (binding, "/work/replacement", profile, "src"),
+            (binding, root, Profile::Exec, "src"),
+            (binding, root, profile, "/work/repo/src"),
+            (binding, root, profile, "src/../docs"),
+            (binding, root, profile, "src\0docs"),
+        ] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                r.validate_project_cwd(binding, root, profile, cwd),
+            )
+            .await
+            .expect("invalid validation request did not return promptly");
+            assert!(result.is_err(), "accepted {binding:?}, {root}, {profile:?}, {cwd:?}");
+            assert!(matches!(cmds.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
     }
 
     #[tokio::test]

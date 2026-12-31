@@ -1126,6 +1126,90 @@ fn a_draft_submitted_during_a_turn_reaches_its_next_request_with_its_edge() {
     });
 }
 
+#[test]
+fn a_chat_submit_wakes_a_model_context_wait_in_the_same_turn() {
+    run_local(|| async {
+        use kaijutsu_kernel::flows::{TurnFlow, TurnStopReason};
+        use kaijutsu_kernel::llm::{ContentBlock, MessageContent, MockClient, Provider, Role as WireRole, stream::StreamEvent};
+
+        const NOTE: &str = "Please check the draft instead.";
+        const WAIT_CALL: &str = "wait-for-context";
+        let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
+        let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
+        let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
+            vec![StreamEvent::ToolUse { id: WAIT_CALL.into(), name: "shell".into(),
+                input: serde_json::json!({"command": "kj wait --timeout 60 --json"}), signature: None }, done("tool_use")],
+            vec![StreamEvent::TextStart, StreamEvent::TextDelta("ack".into()), StreamEvent::TextEnd, done("end_turn")],
+        ]).recording_sent_messages();
+        live_kernel.kernel.llm().write().await.register("mock", std::sync::Arc::new(Provider::Mock(mock)));
+
+        let client = connect_client(addr).await;
+        let kernel = bind(&client).await;
+        let context = open_context(&kernel, "prompt-wakes-wait").await;
+        seed_turn_identity(&live_kernel, context);
+        let other_client = connect_client(addr).await;
+        let other_kernel = bind(&other_client).await;
+        other_kernel.join_context(context, "second-draft-client").await.unwrap();
+
+        let mut turns = live_kernel.kernel.turn_flows().subscribe("turn.*");
+        let ledger = live_kernel.kernel.ledger_flows();
+        let subscribers_before = ledger.topic_subscribers("ledger.changed");
+        kernel.edit_input(context, 0, "Start waiting.", 0).await.unwrap();
+        let first = kernel.submit_input(context, false).await.unwrap().block_id;
+        let started = tokio::time::timeout(Duration::from_secs(10), turns.recv()).await
+            .expect("the first submit should start a turn").expect("turn feed closed").payload;
+        let TurnFlow::Requested { turn_id, after_block_id, .. } = started else {
+            panic!("expected the turn request, got {started:?}");
+        };
+        assert_eq!(after_block_id, first);
+
+        // The context wait subscribes before its initial state read. Unlike the
+        // model's running result block, this proves the builtin reached the wait.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while ledger.topic_subscribers("ledger.changed") <= subscribers_before {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the model shell should enter kj wait");
+        other_kernel.edit_input(context, 0, NOTE, 0).await.unwrap();
+        assert_eq!(sent.lock().len(), 1, "editing the draft must not wake the wait");
+        other_kernel.submit_input(context, false).await.unwrap();
+
+        let ended = tokio::time::timeout(Duration::from_secs(10), turns.recv()).await;
+        if ended.is_err() {
+            live_kernel.kernel.stop_runtime_worker();
+        }
+        let ended = ended.expect("the chat submit should wake kj wait before its deadline")
+            .expect("turn feed closed").payload;
+        assert!(matches!(ended, TurnFlow::Completed { turn_id: id, reason: TurnStopReason::EndTurn, .. } if id == turn_id),
+            "the original turn should finish normally without requesting another turn: {ended:?}");
+
+        let sent = sent.lock().clone();
+        assert_eq!(sent.len(), 2, "the note should ride the normal next tool round");
+        let (wait_index, wait_text, wait_error) = sent[1].iter().enumerate().find_map(|(index, message)| match &message.content {
+            MessageContent::Blocks(blocks) => blocks.iter().find_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, content, is_error } if tool_use_id == WAIT_CALL =>
+                    Some((index, content, *is_error)),
+                _ => None,
+            }),
+            _ => None,
+        }).expect("the next request should carry the settled wait result");
+        assert!(!wait_error, "waking the wait is not a shell error: {wait_text}");
+        let report: serde_json::Value = serde_json::from_str(wait_text).expect("the wait returns a JSON report");
+        assert_eq!(report["status"], "running");
+        assert_eq!(report["resolved_by"], "input");
+        assert!(!wait_text.contains(NOTE), "the wait result must not carry the note: {wait_text}");
+        let note_positions = |request: &[kaijutsu_kernel::llm::Message]| request.iter().enumerate()
+            .filter_map(|(index, message)| (message.role == WireRole::User
+                && matches!(&message.content, MessageContent::Text(text) if text == NOTE)).then_some(index))
+            .collect::<Vec<_>>();
+        assert!(note_positions(&sent[0]).is_empty());
+        let positions = note_positions(&sent[1]);
+        assert_eq!(positions.len(), 1, "the note must arrive exactly once as user input: {:#?}", sent[1]);
+        assert!(positions[0] > wait_index, "the settled result precedes the note in the next request");
+        live_kernel.kernel.shutdown_runtime_worker().await.unwrap();
+    });
+}
+
 /// A fork leaves the player's unsent draft with its parent. The child must
 /// hold no draft, its submit has nothing to send, and no request a model sees
 /// carries the parent's half-typed text. The parent keeps the draft.

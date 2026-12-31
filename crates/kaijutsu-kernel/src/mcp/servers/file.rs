@@ -17,7 +17,9 @@ use crate::file_tools::{
     vfs_walker::VfsWalkerAdapter,
 };
 use crate::vfs::{MountTable, VfsOps};
-use crate::execution::ExecResult;
+use crate::execution::{Binding, ExecResult, Registry};
+use crate::kernel_db::KernelDb;
+use kaijutsu_types::kaishd::Profile;
 
 use super::super::context::CallContext;
 use super::super::error::{McpError, McpResult};
@@ -105,6 +107,75 @@ pub struct GlobParams {
 
 // ── Server ─────────────────────────────────────────────────────────────────
 
+pub(in crate::mcp) struct RemoteFileRoute {
+    pub(in crate::mcp) binding: Binding,
+    pub(in crate::mcp) rel_cwd: String,
+    project_grant: Option<uuid::Uuid>,
+}
+
+/// Resolve the route without turning a failed project or binding lookup into a local call.
+pub(in crate::mcp) fn remote_file_route(
+    db: &KernelDb,
+    execution: Option<&Registry>,
+    ctx: &CallContext,
+    tool: &str,
+) -> McpResult<Option<RemoteFileRoute>> {
+    let context = ctx.require_context()?;
+    let project = db.project_access(context).map_err(|e| McpError::BindingUnavailable {
+        context, reason: format!("could not authorize project file access: {e}"),
+    })?;
+    let bound = db.execution_binding_with_cwd(context).map_err(|e| McpError::BindingUnavailable {
+        context, reason: format!("could not read the file execution binding and directory: {e}"),
+    })?;
+    let Some(project) = project else {
+        return Ok(bound.map(|(binding, rel_cwd)| RemoteFileRoute {
+            binding, rel_cwd, project_grant: None,
+        }));
+    };
+    let deny = || McpError::CapabilityDenied {
+        instance: InstanceId::new(FileToolsServer::INSTANCE), tool: tool.into(),
+    };
+    if db.context_holder(context).map_err(|e| McpError::BindingUnavailable {
+        context, reason: format!("could not read the project performer: {e}"),
+    })? != Some(ctx.inv.actor_id) {
+        return Err(deny());
+    }
+    let required = match tool {
+        "read" => 1,
+        "edit" | "write" => 3,
+        _ => return Err(deny()),
+    };
+    let instance = InstanceId::new(FileToolsServer::INSTANCE);
+    if project.operations & required != required
+        || !db.get_context_binding(context).map_err(|e| McpError::BindingUnavailable {
+            context, reason: format!("could not read project file capabilities: {e}"),
+        })?.is_some_and(|binding| binding.allows_tool(&instance, tool))
+    {
+        return Err(deny());
+    }
+    let pin = project.pinned_export.ok_or_else(|| McpError::Protocol(
+        "project file access requires a pinned execution provider".into(),
+    ))?;
+    if required == 3 && pin.accepted_profile != Profile::Exec {
+        return Err(deny());
+    }
+    let (binding, rel_cwd) = bound.filter(|(binding, _)| *binding == pin.binding())
+        .ok_or_else(|| McpError::Protocol("the project file execution binding changed".into()))?;
+    if execution.and_then(|registry| pin.online(registry)).is_none() {
+        return Err(McpError::Protocol("the project file execution provider is unavailable or no longer matches its pin".into()));
+    }
+    if ctx.reviewed_rel_cwd.as_ref().is_some_and(|reviewed| reviewed != &rel_cwd) {
+        return Err(McpError::Protocol("the project file directory changed since review; nothing was run".into()));
+    }
+    Ok(Some(RemoteFileRoute { binding, rel_cwd, project_grant: Some(project.grant_id) }))
+}
+
+impl RemoteFileRoute {
+    pub(in crate::mcp) fn same_placement(&self, other: &Self) -> bool {
+        self.binding == other.binding && self.project_grant == other.project_grant
+    }
+}
+
 pub struct FileToolsServer {
     instance_id: InstanceId,
     cache: Arc<FileDocumentCache>,
@@ -153,13 +224,35 @@ impl FileToolsServer {
         self
     }
 
+    fn queue_remote_file<T>(
+        &self,
+        execution: &Registry,
+        route: &RemoteFileRoute,
+        ctx: &CallContext,
+        tool: &str,
+        queue: impl FnOnce() -> T,
+    ) -> McpResult<T> {
+        // Order revocation and provider enqueue under the DB lock. The owned
+        // reply future is polled only after this guard is gone.
+        let db = self.config_db.lock();
+        let current = remote_file_route(&db, Some(execution), ctx, tool)?;
+        if !current.is_some_and(|current| route.same_placement(&current)
+            && (route.project_grant.is_none() || route.rel_cwd == current.rel_cwd))
+        {
+            return Err(McpError::Protocol("the file execution placement or project directory changed; nothing was run".into()));
+        }
+        Ok(queue())
+    }
+
     async fn call_remote_tool(
         &self,
-        execution: &crate::execution::Registry,
-        binding: &crate::execution::Binding,
-        rel_cwd: String,
+        execution: &Registry,
+        route: &RemoteFileRoute,
+        ctx: &CallContext,
         params: KernelCallParams,
     ) -> McpResult<KernelToolResult> {
+        let binding = &route.binding;
+        let rel_cwd = ctx.reviewed_rel_cwd.clone().unwrap_or_else(|| route.rel_cwd.clone());
         let exec = match params.tool.as_str() {
             "read" => {
                 let p: ReadParams =
@@ -172,7 +265,8 @@ impl FileToolsServer {
                     offset: p.offset.unwrap_or(1),
                     limit: p.limit.unwrap_or(0),
                 };
-                match execution.file_read(binding, req).await {
+                let reply = self.queue_remote_file(execution, route, ctx, "read", || execution.queue_file_read(binding, req))?;
+                match reply.await {
                     Ok(kaijutsu_types::kaishd::FileReadReply::Ok(o)) => {
                         let mut out = o.content;
                         if o.truncated {
@@ -219,7 +313,8 @@ impl FileToolsServer {
                     mode,
                     new_string: p.new_string,
                 };
-                match execution.file_edit(binding, req).await {
+                let reply = self.queue_remote_file(execution, route, ctx, "edit", || execution.queue_file_edit(binding, req))?;
+                match reply.await {
                     Ok(kaijutsu_types::kaishd::FileEditReply::Ok(o)) => {
                         ExecResult::success(o.message)
                     }
@@ -239,7 +334,8 @@ impl FileToolsServer {
                     path: p.path,
                     content: p.content.into_bytes(),
                 };
-                match execution.file_write(binding, req).await {
+                let reply = self.queue_remote_file(execution, route, ctx, "write", || execution.queue_file_write(binding, req))?;
+                match reply.await {
                     Ok(kaijutsu_types::kaishd::FileWriteReply::Ok(o)) => {
                         ExecResult::success(format!("wrote {} bytes to {}", o.bytes_written, o.path))
                     }
@@ -307,39 +403,22 @@ impl McpServerLike for FileToolsServer {
 
         // Bound execution contexts route typed file tools directly to `kaijutsu-kaishd`,
         // never touching local `FileDocumentCache` or the kernel host filesystem.
-        if let Some(context) = tool_ctx.inv.context_id {
-            let bound = {
-                let db = self.config_db.lock();
-                match db.execution_binding(context) {
-                    Ok(Some(binding)) => {
-                        let rel_cwd = match &tool_ctx.reviewed_rel_cwd {
-                            Some(pinned) => pinned.clone(),
-                            None => db
-                                .execution_rel_cwd(context)
-                                .ok()
-                                .flatten()
-                                .unwrap_or_default(),
-                        };
-                        Some((binding, rel_cwd))
-                    }
-                    Ok(None) => None,
-                    Err(e) => {
-                        return Err(McpError::Protocol(format!(
-                            "failed to read execution binding: {e}"
-                        )));
-                    }
+        if tool_ctx.inv.context_id.is_some() {
+            let bound = remote_file_route(&self.config_db.lock(), self.execution.as_deref(), &tool_ctx, &params.tool)?;
+            if let Some(route) = bound {
+                if tool_ctx.reviewed_local_path.is_some() {
+                    return Err(McpError::Protocol("the reviewed file was local but the context is now remote; nothing was run".into()));
                 }
-            };
-            if let Some((binding, rel_cwd)) = bound {
                 let Some(execution) = &self.execution else {
                     return Ok(from_exec_result(ExecResult::failure(
                         1,
                         "execution registry unavailable for bound file tool",
                     )));
                 };
-                return self
-                    .call_remote_tool(execution, &binding, rel_cwd, params)
-                    .await;
+                return self.call_remote_tool(execution, &route, &tool_ctx, params).await;
+            }
+            if tool_ctx.reviewed_rel_cwd.is_some() {
+                return Err(McpError::Protocol("the reviewed file execution binding disappeared; nothing was run".into()));
             }
         }
 

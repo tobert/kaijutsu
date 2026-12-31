@@ -3,7 +3,16 @@
 
 cap=32000
 
-cwd="$(kj context info --json | jq -r '.cwd // empty')"
+info="$(kj context info --json)"
+provider="$(echo "$info" | jq -r '.execution.provider // empty')"
+if test -n "$provider"; then
+  # A provider owns the workspace. rc scripts run kernel-side and have no
+  # safe provider file read, so omit AGENTS.md rather than reading a local
+  # same-named path.
+  kj rc skip "provider workspace"
+  exit 0
+fi
+cwd="$(echo "$info" | jq -r '.cwd // empty')"
 if test -z "$cwd" || test ! -d "$cwd"; then
   kj rc skip "no working directory"
   exit 0

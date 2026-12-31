@@ -115,10 +115,10 @@ enum PriceCommand {
         #[arg(long)]
         source: Option<String>,
     },
-    /// Append the prices in a CSV file that differ from the ones in force.
+    /// Compare CSV prices with the ones in force, and append changes unless previewing.
     ///
-    /// Prints each change as old and new rates. All of the file is applied or
-    /// none of it. Models and tools the file does not name keep their price.
+    /// Prints each change as old and new rates. A file import applies all changes
+    /// or none. Models and tools not named in the CSV keep their price.
     ///
     /// The columns are those of `/run/prices/current.csv`:
     /// provider,model,meter,unit,per,rate,from,source. The meters are input,
@@ -127,16 +127,28 @@ enum PriceCommand {
     /// model needs input and output; a cache meter with no row becomes unknown.
     /// `from` is unix milliseconds, and an empty one means now.
     Import {
-        /// Absolute path of the CSV file
+        /// Absolute path of the CSV file, or `-` to read up to 64 KiB from stdin in a local shell (requires --dry-run)
         path: String,
-        /// Print the changes and write nothing
+        /// Print the changes without writing prices
         #[arg(long)]
         dry_run: bool,
-        /// Allow a changed price whose `from` is in the past, which changes what turns already run are said to have cost
+        /// Allow a changed price with a past `from`; a live import can change reported costs for earlier turns
         #[arg(long)]
         backdate: bool,
     },
 }
+
+impl PriceArgs {
+    /// Read stdin only for a fully parsed request for a stdin preview.
+    pub(crate) fn wants_preview_stdin(argv: &[String]) -> bool {
+        matches!(argv, [price, import, ..] if price == "price" && import == "import")
+            && matches!(super::try_parse_cached::<Self, _, _>(&argv[1..]), Ok(Self {
+                command: PriceCommand::Import { path, dry_run: true, .. },
+            }) if path == "-")
+    }
+}
+
+pub(crate) const PRICE_PREVIEW_STDIN_MAX_KIB: usize = 64;
 
 impl KjDispatcher {
     fn require_price_write(&self, caller: &KjCaller) -> Result<(), KjResult> {
@@ -146,7 +158,9 @@ impl KjDispatcher {
         })
     }
 
-    pub(crate) async fn dispatch_price(&self, argv: &[String], caller: &KjCaller) -> KjResult {
+    pub(super) async fn dispatch_price(
+        &self, argv: &[String], caller: &KjCaller, preview_stdin: Result<Option<Vec<u8>>, String>,
+    ) -> KjResult {
         let parsed = match super::parse_or_help::<PriceArgs>("price", argv) {
             Ok(parsed) => parsed,
             Err(answer) => return answer,
@@ -195,17 +209,25 @@ impl KjDispatcher {
             }
             PriceCommand::Import { path, dry_run, backdate } => {
                 use crate::vfs::VfsOps;
-                if !dry_run && let Err(denied) = self.require_price_write(caller) {
-                    return denied;
-                }
-                let read = self.kernel().vfs().read_all(std::path::Path::new(&path)).await;
-                let entries = match read.map_err(|e| e.to_string()).and_then(|text| crate::price_csv::parse(&text)) {
-                    Ok(entries) => entries,
-                    Err(e) => return KjResult::Err(format!("kj price import: {path}: {e}; nothing was written")),
+                let (source, read) = if path == "-" {
+                    if !dry_run {
+                        return KjResult::Err("kj price import: stdin requires --dry-run; nothing was written".into());
+                    }
+                    let read = preview_stdin.and_then(|bytes| bytes.filter(|b| !b.is_empty())
+                        .ok_or_else(|| "no CSV input; pass CSV on stdin in a local shell".to_string()));
+                    ("stdin", read)
+                } else {
+                    if !dry_run && let Err(denied) = self.require_price_write(caller) {
+                        return denied;
+                    }
+                    let read = self.kernel().vfs().read_all(std::path::Path::new(&path)).await;
+                    (path.as_str(), read.map_err(|e| e.to_string()))
                 };
-                match self.price_import(entries, dry_run, backdate, caller) {
+                match read.and_then(|bytes| crate::price_csv::parse(&bytes))
+                    .and_then(|entries| self.price_import(entries, dry_run, backdate, caller))
+                {
                     Ok(done) => done,
-                    Err(e) => KjResult::Err(format!("kj price import: {path}: {e}; nothing was written")),
+                    Err(e) => KjResult::Err(format!("kj price import: {source}: {e}; nothing was written")),
                 }
             }
         }

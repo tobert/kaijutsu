@@ -182,7 +182,21 @@ impl Compose {
         self.editor.cursor()
     }
 
-    /// Visual row of the cursor and total wrapped visual rows at `width` (for `Up`/`Down`).
+    /// Whether the cursor is on the first and last logical lines of the draft.
+    /// Vi moves between newlines, not the continuation rows drawn for wrapping.
+    pub fn cursor_line_edges(&mut self) -> (bool, bool) {
+        let text = self.text();
+        let offset = self.cursor();
+        let byte = text.char_indices().nth(offset).map_or(text.len(), |(byte, _)| byte);
+        (!text[..byte].contains('\n'), !text[byte..].contains('\n'))
+    }
+
+    /// Whether typing inserts or replaces text rather than running vi commands.
+    pub fn is_inserting(&self) -> bool {
+        self.editor.mode().is_some_and(|mode| mode.contains("INSERT") || mode.contains("REPLACE"))
+    }
+
+    /// Visual row of the cursor and total wrapped visual rows at `width`.
     pub fn cursor_visual_row(&mut self, width: u16) -> (usize, usize) {
         let (row, _) = self.cursor_cell(width);
         let avail = wrap_width(width);
@@ -191,16 +205,12 @@ impl Compose {
         (usize::from(row), total.max(1))
     }
 
-    /// Whether the draft's cursor is on its first visual row — where `Up`
-    /// stops belonging to the draft and starts scrolling the transcript. A
-    /// one-row draft is the common case, so every `Up` scrolls.
+    /// Whether the draft's cursor is on its first drawn row.
     pub fn cursor_on_first_row(&mut self, width: u16) -> bool {
         self.cursor_visual_row(width).0 == 0
     }
 
-    /// Whether the draft's cursor is on its last visual row — where `Down`
-    /// stops belonging to the draft and does nothing, because the tail is
-    /// already on screen.
+    /// Whether the draft's cursor is on its last drawn row.
     pub fn cursor_on_last_row(&mut self, width: u16) -> bool {
         let (row, total) = self.cursor_visual_row(width);
         row + 1 >= total

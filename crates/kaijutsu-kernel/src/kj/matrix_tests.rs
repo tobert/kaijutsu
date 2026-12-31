@@ -89,6 +89,357 @@ async fn catalog_exposes_only_catalog_verbs_in_help_and_dispatch() {
     assert!(!VERB_MATRIX.is_empty());
 }
 
+fn catalog_audit_seat(d: &KjDispatcher, label: &str, cap: Option<Capability>) -> KjCaller {
+    let ctx = register_context(d, Some(label), None, PrincipalId::new());
+    let caller = performer_caller(d, ctx);
+    let mut binding = ContextToolBinding::new();
+    binding.grant(Capability::Facade("shell".into()));
+    if let Some(cap) = cap {
+        binding.grant(cap);
+    }
+    d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
+    caller
+}
+
+#[tokio::test]
+async fn catalog_audit_stays_within_the_catalog_grant() {
+    let d = test_dispatcher().await;
+    let steward = catalog_audit_seat(&d, "tuning", Some(Capability::Catalog));
+    let house = catalog_audit_seat(&d, "house", Some(Capability::House));
+    let worker = catalog_audit_seat(&d, "worker", None);
+    crate::test_backends::backend(&d.kernel_db().lock(), "alpha", "mock", None, None, None, true);
+    let advertises_catalog = |help: &str| {
+        help.lines().any(|line| line.split_whitespace().next() == Some("catalog"))
+    };
+    let ctx = steward.inv.context_id.unwrap();
+    let before = d.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap().capabilities();
+    assert!(before.contains(&Capability::Catalog) && !before.contains(&Capability::House));
+
+    for caller in [&steward, &house] {
+        let r = d.dispatch(&argv(&["catalog", "audit"]), caller).await;
+        assert!(matches!(r, KjResult::Ok { data: Some(_), .. }), "{r:?}");
+        assert!(advertises_catalog(&ok(&d, caller, &["help"]).await));
+        assert!(ok(&d, caller, &["catalog", "--help"]).await.contains("audit"));
+    }
+    assert!(!advertises_catalog(&ok(&d, &worker, &["help"]).await));
+    denied(&d, &worker, &["catalog", "--help"], "not part of this context's work").await;
+    denied(&d, &worker, &["catalog", "audit"], "not part of this context's work").await;
+
+    for cmd in [
+        &["backend", "show", "alpha"][..],
+        &["backend", "login", "alpha"],
+        &["backend", "set", "alpha", "--kind", "openai"],
+        &["character", "model", "show", "ann"],
+        &["character", "set", "ann", "--no-pings"],
+    ] {
+        denied(&d, &steward, cmd, "outside the catalog grant").await;
+    }
+    denied(&d, &steward, &["binding", "allow", "house"], "not part of this context's work").await;
+    let after = d.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap().capabilities();
+    assert_eq!(before, after, "inspection does not widen the binding");
+}
+
+#[tokio::test]
+async fn catalog_audit_json_keeps_exact_models_and_only_safe_metadata() {
+    use crate::kernel_db::{BackendModelRow, CharacterModelRow, CharacterSlotRow, ModelTunablesRow, NewModelPrice};
+    use crate::runtime::context_shell::{ShellCwd, ShellIdentity, ShellPolicy};
+    use crate::runtime::embedded_kaish::EmbeddedKaish;
+    use crate::runtime::synthesis::NoopBlockSource;
+    use crate::vfs::VfsOps;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    const SHARED: &str = "family/Exact-v1";
+    const FUTURE_ONLY: &str = "family/exact-v1";
+    const UNPINNED: &str = "image/unpinned";
+    const PRICE_ONLY: &str = "price/only";
+    const GATE_PATH: &str = "/config/kernel/gate.toml";
+    const GATE: &str = "[council]\ncontexts = ['review']\ndeadline_ms = 700\n\
+        pool = { method = 'loglinear', weights = 'mass' }\n\
+        [[council.spec]]\nname = 'shell-gate'\ncase = 'shell'\n\
+        [[council.threshold]]\nspec = 'shell-gate'\nallow_at = 0.98\nmass_floor = -0.05\n\
+        [rc.actor.council]\nenabled = true\njudge = 'reviewer'\n";
+
+    let d = Arc::new(test_dispatcher().await);
+    d.set_self_arc();
+    let caller = catalog_audit_seat(&d, "tuning", Some(Capability::Catalog));
+    let context = caller.inv.context_id.unwrap();
+    let private_label = "private-fixture-context";
+    register_context(&d, Some(private_label), None, PrincipalId::new());
+    let price_author = PrincipalId::new();
+    {
+        let db = d.kernel_db().lock();
+        let mut alpha = crate::test_backends::backend(
+            &db, "alpha", "openai", Some("https://url-user:url-secret@alpha.example.ts.net/v1?token=query-secret"),
+            Some("FIXTURE_KEY_ENV"), Some("/work/fixture-key-file"), false,
+        );
+        alpha.request_timeout_secs = Some(25);
+        alpha.idle_timeout_secs = Some(8);
+        alpha.max_concurrent = Some(3);
+        db.upsert_backend(&alpha).unwrap();
+        let beta = crate::test_backends::backend(&db, "beta", "deepseek", None, None, None, false);
+        assert_ne!(alpha.backend_id, beta.backend_id);
+        for (backend_id, model_id, context_window, max_tokens) in [
+            (alpha.backend_id, SHARED, Some(81_920), Some(2048)),
+            (beta.backend_id, SHARED, Some(65_536), Some(4096)),
+            (alpha.backend_id, FUTURE_ONLY, None, None),
+        ] {
+            db.set_backend_model(&BackendModelRow {
+                backend_id, model_id: model_id.into(), context_window,
+                extra: Some(r#"{"credential":"model-extra-secret"}"#.into()),
+                tunables: ModelTunablesRow { max_tokens, temperature: Some(0.5), ..Default::default() },
+                embedding_profile: None,
+            }).unwrap();
+        }
+        for (provider, model, effective_from, input, output, cache_read) in [
+            ("alpha", SHARED, 1, 2_500_000, 7_000_000, None),
+            ("beta", SHARED, 1, 0, 0, Some(0)),
+            ("alpha", FUTURE_ONLY, i64::MAX, 9_000_000, 11_000_000, None),
+            ("alpha", PRICE_ONLY, 1, 60_000, 100_000, None),
+            ("removed", PRICE_ONLY, 1, 80_000, 200_000, None),
+        ] {
+            db.insert_model_price(&NewModelPrice {
+                provider: provider.into(), model: model.into(), effective_from,
+                input, output, cache_read, cache_write_5m: cache_read, cache_write_1h: cache_read,
+                source: "price-source-secret".into(), set_by: Some(price_author),
+            }).unwrap();
+        }
+        let sheet = |name: &str| {
+            let principal = PrincipalId::new();
+            db.insert_character(&character_row(principal, name)).unwrap();
+            principal
+        };
+        let reader = sheet("reader");
+        let alternate = sheet("alternate");
+        let reviewer = sheet("reviewer");
+        for (principal_id, backend_id, max_tokens, context_cap) in [
+            (reader, alpha.backend_id, Some(1024), Some(32_768)),
+            (alternate, alpha.backend_id, Some(512), None),
+            (reviewer, beta.backend_id, None, None),
+        ] {
+            db.set_character_model(&CharacterModelRow {
+                principal_id, backend_id, model: SHARED.into(), max_tokens, context_cap,
+                temperature: None, top_p: None, effort: None, thinking_budget: None,
+                thinking_style: None, decide: None, preview_kib: None, verbosity: None,
+                reasoning_summary: None, replay_phase: None,
+            }).unwrap();
+        }
+        for (role, model, max_tokens, temperature) in [
+            ("distill", SHARED, None, Some(0.25)),
+            ("image", UNPINNED, Some(256), None),
+        ] {
+            db.set_character_slot(&CharacterSlotRow {
+                principal_id: alternate, role: role.into(), backend_id: beta.backend_id,
+                model: model.into(), max_tokens, temperature, top_p: None, effort: None,
+                thinking_budget: None, thinking_style: None,
+            }).unwrap();
+        }
+    }
+    install_rc_script_file(&d, GATE_PATH, GATE).await;
+    let shell = EmbeddedKaish::for_context(
+        &d, "catalog-audit", ShellIdentity {
+            requester: caller.inv.principal_id, performer: caller.inv.actor_id,
+            reviewer: None, context, session: caller.inv.session_id,
+        }, ShellPolicy::ReadOnly, ShellCwd::Context, None, Arc::new(NoopBlockSource),
+    ).await.unwrap();
+    let db_changes = || d.kernel_db().lock().conn_for_ledger()
+        .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0)).unwrap();
+    let before = db_changes();
+    assert!(d.kernel_db().lock().list_pending_asks().unwrap().is_empty());
+
+    // The audit reads stored settings, even with no providers loaded and the registry busy.
+    let registry = d.kernel().llm().write().await;
+    let command = "kj catalog audit --json";
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), shell.execute_with_options(
+        command, kaish_kernel::ExecuteOptions::default(),
+    )).await.expect("catalog audit must not wait for the LLM registry").unwrap();
+    drop(registry);
+    assert!(result.ok(), "{command}: {result:?}");
+    let stdout = result.text_out();
+    let report: Value = serde_json::from_str(&stdout).expect("catalog audit --json renders structured data");
+    for secret in [
+        "url-user", "url-secret", "query-secret", "alpha.example.ts.net", "FIXTURE_KEY_ENV",
+        "/work/fixture-key-file", "model-extra-secret", "price-source-secret", private_label,
+        &price_author.to_hex(),
+    ] {
+        for output in [stdout.as_ref(), result.err.as_str()] {
+            assert!(!output.contains(secret), "catalog audit exposes {secret}");
+        }
+    }
+    assert_eq!(db_changes(), before, "catalog audit must not write SQLite rows");
+    assert!(d.kernel_db().lock().list_pending_asks().unwrap().is_empty());
+    assert_eq!(d.kernel().vfs().read_all(std::path::Path::new(GATE_PATH)).await.unwrap(), GATE.as_bytes());
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["price_unit"], "micro_usd_per_million_tokens");
+    let backend = audit_row(&report["backends"], |r| r["name"] == "alpha");
+    assert_eq!(backend["kind"], "openai");
+    assert_eq!(backend["request_timeout_secs"], 25);
+    assert_eq!(backend["idle_timeout_secs"], 8);
+    assert_eq!(backend["max_concurrent"], 3);
+
+    let model = |backend: &str, id: &str| audit_row(&report["models"], |r| r["backend"] == backend && r["model"] == id);
+    let paid = model("alpha", SHARED);
+    let free = model("beta", SHARED);
+    assert_eq!(paid["metadata_status"], "pinned");
+    assert_eq!(paid["context_window"], 81_920);
+    assert_eq!(free["context_window"], 65_536);
+    assert_eq!(paid["tunables"]["max_tokens"], 2048);
+    assert_eq!(free["tunables"]["max_tokens"], 4096);
+    assert_eq!(paid["price"], json!({"input":2500000,"output":7000000,"cache_read":null,"cache_write_5m":null,"cache_write_1h":null}));
+    assert_eq!(free["price"], json!({"input":0,"output":0,"cache_read":0,"cache_write_5m":0,"cache_write_1h":0}));
+    let future = model("alpha", FUTURE_ONLY);
+    assert_eq!(future["metadata_status"], "pinned");
+    assert_eq!(future.get("context_window"), Some(&Value::Null));
+    assert_eq!(future.get("price"), Some(&Value::Null));
+    let unpinned = model("beta", UNPINNED);
+    assert_eq!(unpinned["metadata_status"], "unpinned");
+    assert_eq!(unpinned.get("price"), Some(&Value::Null));
+    assert_eq!(model("alpha", PRICE_ONLY)["metadata_status"], "unpinned");
+    assert_eq!(model("alpha", PRICE_ONLY)["price"]["input"], 60_000);
+    assert_eq!(model("removed", PRICE_ONLY)["metadata_status"], "missing_backend");
+    assert_eq!(model("removed", PRICE_ONLY)["price"]["input"], 80_000);
+    assert_eq!(paid["protected"], false, "the other backend is not the judge");
+    assert_eq!(free["protected"], true);
+    assert_eq!(report["judging_references"], json!([{"character":"reviewer","role":"council_judge","status":"live"}]));
+
+    let binding = |name: &str, role: &str| {
+        let character = audit_row(&report["characters"], |r| r["name"] == name);
+        audit_row(&character["bindings"], |r| r["role"] == role)
+    };
+    let primary = binding("reader", "model");
+    assert_eq!(primary["source"], "character_model");
+    assert_eq!(primary["explicit_tunables"]["max_tokens"], 1024);
+    assert_eq!(primary["inherited_tunables"]["temperature"], 0.5);
+    assert_eq!(primary["context_cap"], 32_768);
+    assert_eq!(primary["effective_context_window"], 32_768);
+    let fallback = binding("reader", "distill");
+    assert_eq!(fallback["source"], "model_fallback");
+    assert_eq!(fallback["backend"], "alpha");
+    assert_eq!(fallback["model"], SHARED);
+    assert_eq!(fallback["explicit_tunables"]["max_tokens"], 1024);
+    assert_eq!(fallback.get("context_cap"), Some(&Value::Null));
+    assert_eq!(fallback["effective_context_window"], 81_920);
+    let explicit = binding("alternate", "distill");
+    assert_eq!(explicit["source"], "character_slot");
+    assert_eq!(explicit["backend"], "beta");
+    assert_eq!(explicit["effective_context_window"], 65_536);
+    assert_eq!(explicit["explicit_tunables"]["temperature"], 0.25);
+    assert_eq!(explicit["inherited_tunables"]["max_tokens"], 4096);
+    assert!(explicit["inherited_tunables"]["temperature"].is_null());
+
+    let help = shell.execute_with_options("kj catalog audit --help", kaish_kernel::ExecuteOptions::default()).await.unwrap();
+    assert!(help.ok(), "{help:?}");
+    let help = help.text_out();
+    assert!(help.contains("--model <BACKEND/MODEL>"), "{help}");
+    assert!(help.contains("aliases are not expanded") && help.contains("--json"), "{help}");
+
+    let command = "kj catalog audit --model 'alpha/family/Exact-v1' --json";
+    let filtered = shell.execute_with_options(command, kaish_kernel::ExecuteOptions::default()).await.unwrap();
+    assert!(filtered.ok(), "{command}: {filtered:?}");
+    let filtered: Value = serde_json::from_str(&filtered.text_out()).expect("filtered audit renders JSON");
+    assert_eq!(filtered["backends"], json!([backend]));
+    assert_eq!(filtered["models"], json!([paid]));
+    assert_eq!(filtered["judging_references"], json!([]));
+    let characters = &filtered["characters"];
+    assert_eq!(characters.as_array().unwrap().len(), 2, "only matching characters: {characters}");
+    let reader = audit_row(characters, |row| row["name"] == "reader");
+    let alternate = audit_row(characters, |row| row["name"] == "alternate");
+    assert_eq!(reader["bindings"].as_array().unwrap().len(), 2);
+    assert_eq!(audit_row(&reader["bindings"], |row| row["role"] == "model"), primary);
+    assert_eq!(audit_row(&reader["bindings"], |row| row["role"] == "distill"), fallback);
+    assert_eq!(alternate["bindings"], json!([binding("alternate", "model")]));
+
+    for command in [
+        "kj catalog audit --model 'alpha' --json",
+        "kj catalog audit --model 'alpha/' --json",
+        "kj catalog audit --model 'alpha/family/EXACT-v1' --json",
+        "kj catalog audit --model 'unknown/family/Exact-v1' --json",
+    ] {
+        let refused = shell.execute_with_options(command, kaish_kernel::ExecuteOptions::default()).await.unwrap();
+        assert!(!refused.ok(), "must refuse {command}: {refused:?}");
+    }
+    assert_eq!(db_changes(), before, "filtered audits must not write SQLite rows");
+}
+
+#[tokio::test]
+async fn catalog_audit_includes_a_model_protected_only_by_a_live_context_slot() {
+    use serde_json::{Value, json};
+
+    const LABEL: &str = "private-guardian-context";
+    const OLD: &str = "family/Old";
+    let d = test_dispatcher().await;
+    let caller = catalog_audit_seat(&d, "tuning", Some(Capability::Catalog));
+    let guard = PrincipalId::new();
+    let context = register_context(&d, Some(LABEL), None, guard);
+    {
+        let db = d.kernel_db().lock();
+        crate::test_backends::backend(&db, "local", "mock", None, None, None, true);
+        db.insert_character(&crate::kernel_db::CharacterRow {
+            rc_dir: Some("guardian".into()),
+            ..character_row(guard, "watch")
+        }).unwrap();
+        db.seed_test_slots(guard, "local", OLD, &["model"]).unwrap();
+        db.write_context_character(context, guard, None, None).unwrap();
+        db.seed_test_slots(guard, "local", "family/New", &["model"]).unwrap();
+        assert_eq!(db.context_slot(context, "model").unwrap().unwrap().model, OLD);
+    }
+
+    for cmd in [
+        &["catalog", "audit", "--json"][..],
+        &["catalog", "audit", "--model", "local/family/Old", "--json"],
+    ] {
+        let r = d.dispatch(&argv(cmd), &caller).await;
+        let KjResult::Ok { message, data: Some(data), .. } = r else { panic!("{cmd:?}: {r:?}"); };
+        for output in [&message, &data.to_string()] {
+            assert!(!output.contains(LABEL) && !output.contains(&context.to_hex()) && !output.contains(&context.to_string()),
+                "audit exposes the guarding context");
+        }
+        let old = audit_row(&data["models"], |row| row["backend"] == "local" && row["model"] == OLD);
+        assert_eq!(old["protected"], true);
+        assert_eq!(old["metadata_status"], "unpinned");
+        assert_eq!(old.get("price"), Some(&Value::Null));
+        if cmd.contains(&"--model") {
+            assert_eq!(data["models"], json!([old]));
+            assert_eq!(data["characters"], json!([]), "a context snapshot is not a character binding");
+            assert_eq!(data["judging_references"], json!([]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn catalog_audit_uses_the_later_price_id_at_the_same_effective_time() {
+    use crate::kernel_db::NewModelPrice;
+
+    let d = test_dispatcher().await;
+    let caller = catalog_audit_seat(&d, "tuning", Some(Capability::Catalog));
+    {
+        let db = d.kernel_db().lock();
+        crate::test_backends::backend(&db, "local", "mock", None, None, None, true);
+        for (effective_from, input) in [(2, 10), (2, 20), (1, 30)] {
+            db.insert_model_price(&NewModelPrice {
+                provider: "local".into(), model: "family/Small".into(), effective_from, input, output: 0,
+                cache_read: None, cache_write_5m: None, cache_write_1h: None, source: String::new(), set_by: None,
+            }).unwrap();
+        }
+    }
+    for cmd in [
+        &["catalog", "audit", "--json"][..],
+        &["catalog", "audit", "--model", "local/family/Small", "--json"],
+    ] {
+        let r = d.dispatch(&argv(cmd), &caller).await;
+        let KjResult::Ok { data: Some(data), .. } = r else { panic!("{cmd:?}: {r:?}"); };
+        let model = audit_row(&data["models"], |row| row["backend"] == "local" && row["model"] == "family/Small");
+        assert_eq!(model["price"]["input"], 20, "{cmd:?}");
+    }
+}
+
+fn audit_row(rows: &serde_json::Value, matches: impl Fn(&serde_json::Value) -> bool) -> &serde_json::Value {
+    let mut found = rows.as_array().expect("catalog rows are an array").iter().filter(|row| matches(row));
+    let row = found.next().unwrap_or_else(|| panic!("missing row in {rows}"));
+    assert!(found.next().is_none(), "duplicate row for {row}");
+    row
+}
+
 #[tokio::test]
 async fn catalog_inspects_configuration_and_appends_prices() {
     use crate::vfs::VfsOps;

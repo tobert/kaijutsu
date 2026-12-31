@@ -334,6 +334,7 @@ impl KernelDb {
             // Refuse a successor that is gone before any pointer moves: it
             // has no live place to take, and the predecessor keeps its own.
             db.require_live_rotation_successor(predecessor, successor)?;
+            db.require_same_live_project(predecessor, successor)?;
             db.rotate_actor_instance(predecessor, successor)?;
             // A console pointer moving does not touch the predecessor's supervisor.
             db.conn.execute(
@@ -755,6 +756,7 @@ impl KernelDb {
     }
 
     fn promote_context_writes(&self, id: ContextId, requested: Option<u8>) -> KernelDbResult<Promotion> {
+        self.require_project_ready(id)?;
         let row = self.get_context(id)?
             .ok_or_else(|| KernelDbError::NotFound(format!("context {}", id.short())))?;
         if !row.is_archived() && row.promoted_at.is_some()

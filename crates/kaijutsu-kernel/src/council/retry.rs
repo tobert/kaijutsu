@@ -9,10 +9,21 @@ pub(super) async fn infer<T, F: Future<Output = T>>(
     config: &GuardianConfig,
     attempts: &mut u32,
     endpoint: Option<&crate::llm::endpoint::Endpoint>,
-    mut call: impl FnMut(Duration) -> F,
+    call: impl FnMut(Duration) -> F,
     retryable: impl Fn(&T) -> bool,
 ) -> Result<T, String> {
     let deadline = Instant::now() + Duration::from_millis(config.deadline_ms);
+    infer_until(config, deadline, attempts, endpoint, call, retryable).await
+}
+
+pub(super) async fn infer_until<T, F: Future<Output = T>>(
+    config: &GuardianConfig,
+    deadline: Instant,
+    attempts: &mut u32,
+    endpoint: Option<&crate::llm::endpoint::Endpoint>,
+    mut call: impl FnMut(Duration) -> F,
+    retryable: impl Fn(&T) -> bool,
+) -> Result<T, String> {
     let expired = || format!("no answer within the {} ms deadline", config.deadline_ms);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());

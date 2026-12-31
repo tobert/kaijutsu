@@ -27,11 +27,44 @@ cap=6000
 
 info="$(kj context info --json)"
 ctx="$(echo "$info" | jq -r '.label // .context_id_short // "<context>"')"
-# A provider owns this workspace. Never inspect a same-named kernel path.
+project="$(echo "$info" | jq -r '.project.label // empty')"
+if test -n "$project"; then
+  status="$(echo "$info" | jq -r '.project.status')"
+  if test "$status" = "board_only"; then
+    kj block create --role system --kind notification --content "Project: $project (no execution provider). Use standalone kj commands for coordination. This project has no shell directory or file access."
+    kj rc skip "project without a provider"
+    exit 0
+  fi
+  access="$(echo "$info" | jq -r '.project.access')"
+  project="Project: $project ($access). "
+fi
+# A provider owns this workspace. Never inspect a same-named kernel path:
+# rc scripts run kernel-side, so report the binding's facts from context
+# info and let workspace shell and file tools route through the provider.
 provider="$(echo "$info" | jq -r '.execution.provider // empty')"
 if test -n "$provider"; then
   workspace="$(echo "$info" | jq -r '.execution.workspace')"
-  kj block create --role system --kind notification --content "Execution: $provider, workspace: $workspace. The shell supports only pwd, cat .kaishd-sentinel and git rev-parse HEAD as read-only probes. Check availability with kj context info . even when disconnected. There is no local fallback."
+  available="$(echo "$info" | jq -r '.execution_available // false')"
+  rel="$(echo "$info" | jq -r '.execution_rel_cwd // empty')"
+  if test "$available" = "true"; then
+    profile="$(echo "$info" | jq -r '.execution_profile // empty')"
+    root="$(echo "$info" | jq -r '.execution_workspace_root // empty')"
+    if test -n "$rel"; then
+      location="$root/$rel"
+    else
+      location="$root"
+    fi
+    detail="available, profile $profile, cwd $location"
+  elif test -n "$rel"; then
+    detail="unavailable, workspace-relative cwd $rel"
+  else
+    detail="unavailable"
+  fi
+  route="Workspace shell and file tools route through this provider binding; kj and rc scripts run in the kernel."
+  if test -n "$project" && test "$access" = "read_only" && test "$(echo "$info" | jq -r '.project.profile')" = "exec"; then
+    route="Use read for workspace files. The shell tool runs standalone kj commands only. If bound, shell_readonly can run read-only workspace programs."
+  fi
+  kj block create --role system --kind notification --content "${project}Execution: $provider, workspace: $workspace ($detail). $route Check status with kj context info .; there is no local fallback. Workspace AGENTS.md is not loaded for a provider binding."
   kj rc skip "provider workspace"
   exit 0
 fi

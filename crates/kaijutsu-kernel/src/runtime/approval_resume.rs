@@ -482,27 +482,48 @@ fn verify_exact_admission_check(
     context_id: ContextId,
     expected_action_kind: &str,
 ) -> AdmissionCheck {
+    let snapshot = admission_snapshot(&kernel.kernel_db().lock(), request_id, context_id);
+    verify_exact_admission_snapshot(kernel, request_id, context_id, expected_action_kind, snapshot)
+}
+
+struct AdmissionSnapshot {
+    admission: crate::kernel_db::ApprovalAdmission,
+    current_performer: Option<PrincipalId>,
+    current_root: Option<PrincipalId>,
+    current_provider: String,
+}
+
+fn admission_snapshot(
+    db: &KernelDb, request_id: &str, context_id: ContextId,
+) -> Result<AdmissionSnapshot, AdmissionCheck> {
+    let admission = match db.approval_admission(request_id) {
+        Ok(Some(adm)) => adm,
+        Ok(None) => return Err(AdmissionCheck::Refuse(format!("ask {request_id} recorded no original admission; nothing was run"))),
+        Err(e) => return Err(AdmissionCheck::Defer(format!("could not read original admission for ask {request_id}: {e}; nothing was run"))),
+    };
+    let current_performer = db.get_context(context_id).map(|row| row.and_then(|r| r.performer))
+        .map_err(|e| AdmissionCheck::Defer(format!("could not read context {context_id}: {e}; nothing was run")))?;
+    let current_root = db.live_lineage_root(context_id)
+        .map_err(|e| AdmissionCheck::Defer(format!("could not read lineage root of {context_id}: {e}; nothing was run")))?;
+    // This snapshot checks identity only. A revoked project must settle its
+    // receipt after the claim, rather than look like a transient DB failure.
+    let current_provider = db.execution_binding(context_id)
+        .map(|binding| binding.and_then(|b| serde_json::to_string(&b).ok()).unwrap_or_default())
+        .map_err(|e| AdmissionCheck::Defer(format!("could not read remote provider binding for {context_id}: {e}; nothing was run")))?;
+    Ok(AdmissionSnapshot { admission, current_performer, current_root, current_provider })
+}
+
+fn verify_exact_admission_snapshot(
+    kernel: &Kernel,
+    request_id: &str,
+    context_id: ContextId,
+    expected_action_kind: &str,
+    snapshot: Result<AdmissionSnapshot, AdmissionCheck>,
+) -> AdmissionCheck {
     use crate::kernel_db::AdmissionKind;
-    let (admission, current_performer, current_root, current_provider) = {
-        let db = kernel.kernel_db().lock();
-        let admission = match db.approval_admission(request_id) {
-            Ok(Some(adm)) => adm,
-            Ok(None) => return AdmissionCheck::Refuse(format!("ask {request_id} recorded no original admission; nothing was run")),
-            Err(e) => return AdmissionCheck::Defer(format!("could not read original admission for ask {request_id}: {e}; nothing was run")),
-        };
-        let current_performer = match db.get_context(context_id) {
-            Ok(row) => row.and_then(|r| r.performer),
-            Err(e) => return AdmissionCheck::Defer(format!("could not read context {context_id}: {e}; nothing was run")),
-        };
-        let current_root = match db.live_lineage_root(context_id) {
-            Ok(root) => root,
-            Err(e) => return AdmissionCheck::Defer(format!("could not read lineage root of {context_id}: {e}; nothing was run")),
-        };
-        let current_provider = match super::remote_run::RemoteSubmission::capture(&db, context_id) {
-            Ok(remote) => remote.and_then(|r| serde_json::to_string(&r.binding).ok()).unwrap_or_default(),
-            Err(e) => return AdmissionCheck::Defer(format!("could not read remote provider binding for {context_id}: {e}; nothing was run")),
-        };
-        (admission, current_performer, current_root, current_provider)
+    let AdmissionSnapshot { admission, current_performer, current_root, current_provider } = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(failure) => return failure,
     };
     if admission.context_id != context_id {
         return AdmissionCheck::Refuse(format!("ask {request_id} target context changed since admission; nothing was run"));
@@ -581,6 +602,32 @@ fn verify_exact_admission_check(
         }
     }
     AdmissionCheck::Ok(admission)
+}
+
+/// Recheck the original approval under the same DB guard that orders enqueue.
+pub(super) fn verify_commit_admission(
+    kernel: &Kernel, db: &KernelDb, request_id: &str, context_id: ContextId, actor: PrincipalId,
+    source: &str, mode: super::remote_run::RemoteRequestMode,
+) -> Result<(), String> {
+    let stale = || "the original commit approval is no longer valid; nothing ran. Send the command again.".to_string();
+    let row = db.get_approval(request_id).map_err(|_| stale())?.ok_or_else(stale)?;
+    if row.status != crate::ApprovalStatus::Allowed || row.exec_source.as_deref() != Some(source)
+        || row.context_id.as_slice() != context_id.as_bytes().as_slice()
+        || row.actor_id.as_deref() != Some(actor.as_bytes().as_slice())
+        || !matches!(runs_read_only(row.origin, row.instance.as_deref(), row.tool.as_deref()), Ok(false))
+        || !db.ask_redeemed(request_id).map_err(|_| stale())?
+    {
+        return Err(stale());
+    }
+    let rows = db.ask_env(request_id).map_err(|_| stale())?;
+    if super::remote_run::RemoteRequestMode::recorded(&rows, kernel.timeouts().shell_command_max).ok() != Some(mode) {
+        return Err(stale());
+    }
+    let action = crate::kernel_db::admission_action_kind(row.origin);
+    match verify_exact_admission_snapshot(kernel, request_id, context_id, action, admission_snapshot(db, request_id, context_id)) {
+        AdmissionCheck::Ok(admission) if row.principal_id.as_slice() == admission.principal_id.as_bytes().as_slice() => Ok(()),
+        _ => Err(stale()),
+    }
 }
 
 #[cfg(test)]
@@ -922,7 +969,7 @@ async fn act_on_executable_answer(
             if current_provider != verified_admission.provider_id {
                 return Err("the context's execution provider changed since this ask was recorded; nothing ran.".into());
             }
-            let pinned = super::remote_run::RemoteSubmission::approved(now, &rows)?;
+            let pinned = super::remote_run::RemoteSubmission::approved(now, &rows, source, kernel.timeouts().shell_command_max)?;
             let elsewhere = bound
                 && kaish_kernel::plan_program(source).is_ok_and(|planned| {
                     matches!(crate::execution::classify_planned(&planned), crate::execution::ProgramTarget::Workspace)
@@ -930,12 +977,28 @@ async fn act_on_executable_answer(
             match pinned {
                 None if elsewhere => Err("this ask recorded no execution provider, so nothing ran. Send the command again.".into()),
                 None => Ok(None),
-                Some(submission) => {
-                    let mode = super::remote_run::RemoteRequestMode::recorded(&rows, kernel.timeouts().shell_command_max)?;
+                Some((submission, mode)) => {
+                    if mode.review().is_some() {
+                        super::commit_guard::authorize(kernel, &db, context_id, ask.actor, &submission)?;
+                    }
                     Ok(Some((submission, mode)))
                 }
             }
         })
+    };
+    let remote = match remote {
+        Ok(Some((submission, mode))) if mode.review().is_some() => {
+            let request = submission.request("approval-pickup".into(), source.into(), ask.stdin.clone(), read_only, mode);
+            prepare_while_running(stop, super::commit_guard::verified_request(
+                kernel, context_id, ask.actor, &submission, &request, mode.review(),
+            )).await.and_then(|verified| {
+                if verified.is_none() || receipt.as_ref().is_some_and(|receipt| receipt.ask_id.as_deref() != Some(answer.request_id.as_str())) {
+                    return Err("the command does not match its commit approval; nothing ran".into());
+                }
+                Ok(Some((submission, mode)))
+            })
+        }
+        other => other,
     };
     let kaish = match &remote {
         Ok(None) => Some(match prepare_while_running(stop, async {
@@ -1107,11 +1170,9 @@ async fn act_on_executable_answer(
     }
     let outcome = match (&remote, &kaish) {
         (Ok(Some((submission, mode))), _) => {
-            if let Some(ready) = job_ready {
-                let _ = ready.send(());
-            }
             super::remote_run::run_approved(
                 kernel, &receipt, submission, source, ask.stdin.clone(), read_only, *mode, run_cancel.clone(),
+                ask.actor, job_ready,
             )
             .await
         }

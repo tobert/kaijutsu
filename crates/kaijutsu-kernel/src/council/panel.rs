@@ -327,7 +327,7 @@ impl Panel {
             })
             .collect();
         let reviewer = self.review.as_ref().map(|r| {
-            serde_json::json!({
+            let mut reply = serde_json::json!({
                 "guardian": r.guardian,
                 "backend": r.backend,
                 "model": r.model,
@@ -335,7 +335,11 @@ impl Panel {
                 "ms": r.elapsed.as_millis() as u64,
                 "error": r.assessed.result.as_ref().err(),
                 "reply": r.assessed.raw,
-            })
+            });
+            if let Some(original) = &r.assessed.before_format_correction {
+                reply["format_correction"] = serde_json::json!({"version": 1, "original_reply": original});
+            }
+            reply
         });
         serde_json::json!({ "judges": judges, "reviewer": reviewer })
     }
@@ -357,7 +361,7 @@ pub(crate) struct Bench {
 pub(crate) struct Run<'a> {
     pub(crate) config: &'a crate::kj::gate_policy::GuardianConfig,
     pub(crate) origin: Option<crate::llm::session::Origin>,
-    /// `None` records each call as the judge's own role.
+    /// In a live panel, `None` records each call as the judge's own role.
     pub(crate) role: Option<SideRole>,
     pub(crate) evidence: &'a str,
     /// The reviewer's system text, or why it could not be read.
@@ -382,7 +386,7 @@ pub(crate) async fn run(
     questions: Result<&Questions, &str>,
     run: Run<'_>,
 ) -> Panel {
-    let started = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(run.config.deadline_ms);
     let seats: Vec<Result<&ResolvedGuardian, &(String, String)>> =
         std::iter::once(Ok(bound)).chain(bench.also.iter().map(|seat| seat.as_ref())).collect();
     let replies: Vec<Reply> = match questions {
@@ -428,7 +432,7 @@ pub(crate) async fn run(
         })
         .collect();
     let review = match &bench.reviewer {
-        Some(seat) if !all_fine(&members) => Some(review(kernel, seat, &members, run, started).await),
+        Some(seat) if !all_fine(&members) => Some(review(kernel, seat, &members, run, deadline).await),
         _ => None,
     };
     let reviewed = match (&bench.reviewer, &review) {
@@ -444,12 +448,12 @@ pub(crate) async fn run(
     Panel { members, review, ruling }
 }
 
-async fn review(kernel: &crate::Kernel, seat: &Seat, members: &[Member], run: Run<'_>, started: std::time::Instant) -> Review {
+async fn review(kernel: &crate::Kernel, seat: &Seat, members: &[Member], run: Run<'_>, deadline: tokio::time::Instant) -> Review {
     let down = |guardian: &str, backend: &str, model: &str, why: String| Review {
         guardian: guardian.to_string(),
         backend: backend.to_string(),
         model: model.to_string(),
-        assessed: Assessed { result: Err(why), raw: None, attempts: 0 },
+        assessed: Assessed::down(why, 0),
         elapsed: std::time::Duration::ZERO,
     };
     let resolved = match seat {
@@ -462,9 +466,8 @@ async fn review(kernel: &crate::Kernel, seat: &Seat, members: &[Member], run: Ru
         None => return down(&resolved.guardian_name, &resolved.backend, &resolved.model, "the reviewer has no policy".into()),
     };
     let text = with_first_judges(run.evidence, members);
-    let mut config = run.config.clone();
-    config.deadline_ms = run.config.deadline_ms.saturating_sub(started.elapsed().as_millis() as u64);
-    if config.deadline_ms == 0 {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
         let why = format!("no time was left of the {} ms deadline", run.config.deadline_ms);
         return down(&resolved.guardian_name, &resolved.backend, &resolved.model, why);
     }
@@ -473,7 +476,8 @@ async fn review(kernel: &crate::Kernel, seat: &Seat, members: &[Member], run: Ru
     }
     let asked = std::time::Instant::now();
     let role = run.role.unwrap_or(SideRole::Guardian);
-    let assessed = super::guardian::assess(kernel, resolved, &config, run.origin, role, system, &text).await;
+    let window = super::guardian::ReviewWindow { deadline, live: run.role.is_none() };
+    let assessed = super::guardian::assess_chat(kernel, resolved, run.config, run.origin, role, system, &text, Some(window)).await;
     Review {
         guardian: resolved.guardian_name.clone(),
         backend: resolved.backend.clone(),

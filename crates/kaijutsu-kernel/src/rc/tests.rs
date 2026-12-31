@@ -5613,6 +5613,278 @@ esac
         .unwrap();
     }
 
+    /// Register a connected `kaishd` provider for the bound-orientation
+    /// fixtures. Dropping the returned receiver disconnects the provider while
+    /// leaving its durable binding intact.
+    async fn register_orientation_provider(
+        d: &KjDispatcher,
+        workspace_root: &str,
+        profile: kaijutsu_types::kaishd::Profile,
+    ) -> (
+        crate::execution::Binding,
+        tokio::sync::mpsc::Receiver<crate::execution::ProviderCommand>,
+    ) {
+        let fingerprint = "orientation-provider";
+        let (info, jobs) = d
+            .kernel()
+            .execution()
+            .register(
+                s(fingerprint),
+                kaijutsu_types::kaishd::Hello {
+                    protocol_major: kaijutsu_types::PROTOCOL_MAJOR,
+                    provider: s(fingerprint),
+                    workspace: s("src"),
+                    workspace_root: s(workspace_root),
+                    generation: s("one"),
+                    boot_id: [1u8; 16],
+                    conn_seq: 1,
+                    profile,
+                    max_concurrent_ops: 4,
+                    confinement_backend: s("none"),
+                    label: None,
+                },
+            )
+            .await
+            .expect("register orientation provider");
+        (info.binding, jobs)
+    }
+
+    /// Build a context already bound to `binding` at workspace-relative
+    /// `rel_cwd` over the real `coder` create rc tree, and run its create
+    /// lifecycle. This is the committed state of a bound worker: it has an
+    /// execution binding and no kernel-local shell cwd.
+    async fn bound_coder_create(
+        d: &std::sync::Arc<KjDispatcher>,
+        label: &str,
+        binding: &crate::execution::Binding,
+        rel_cwd: &str,
+    ) -> ContextId {
+        let ctx = register_context(d, Some(label), None, PrincipalId::new());
+        perform_with_rc_dir(d, ctx, "coder");
+        {
+            let db = d.kernel_db().lock();
+            db.insert_execution_binding(ctx, binding).unwrap();
+            if !rel_cwd.is_empty() {
+                db.set_execution_rel_cwd(ctx, rel_cwd).unwrap();
+            }
+        }
+        let admission = admit(d, ctx);
+        crate::rc::run(
+            d,
+            test_invocation("create", &admission),
+            &caller_with_context(ctx),
+        )
+        .await
+        .expect("bound coder create rc lifecycle");
+        ctx
+    }
+
+    /// Whether `text` contains `word` as a standalone word, so `available`
+    /// does not match `unavailable` or `availability`.
+    fn contains_word(text: &str, word: &str) -> bool {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|part| part == word)
+    }
+
+    /// The one bound-orientation notification naming `provider`.
+    fn bound_orientation_note(
+        blocks: &[kaijutsu_types::BlockSnapshot],
+        provider: &str,
+    ) -> kaijutsu_types::BlockSnapshot {
+        let mut matching = blocks
+            .iter()
+            .filter(|b| b.kind == BlockKind::Notification && b.content.contains(provider))
+            .cloned();
+        let note = matching
+            .next()
+            .unwrap_or_else(|| panic!("no bound orientation notification for {provider}: {blocks:#?}"));
+        assert!(
+            matching.next().is_none(),
+            "expected one bound orientation notification for {provider}: {blocks:#?}"
+        );
+        note
+    }
+
+    /// A checkout below the export root carries its own provider cwd, profile
+    /// and availability. The notice names those facts, drops the obsolete
+    /// three-probe claim, and never inspects the same-named kernel-local path.
+    #[test]
+    fn coder_create_bound_orients_a_checkout_below_the_export_root() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            let local = tempfile::tempdir().unwrap();
+            write_file(local.path(), "export/checkout/local-decoy.txt", "x");
+            write_file(local.path(), "export/checkout/AGENTS.md", "LOCAL DECOY RULES\n");
+            d.kernel()
+                .mount("/work", crate::vfs::backends::LocalBackend::new(local.path()))
+                .await;
+            let (binding, _jobs) =
+                register_orientation_provider(&d, "/work/export", kaijutsu_types::kaishd::Profile::Exec).await;
+            let ctx = bound_coder_create(&d, "bound-checkout", &binding, "checkout").await;
+            let blocks = d.block_store().block_snapshots(ctx).unwrap();
+            let note = bound_orientation_note(&blocks, &binding.provider);
+            let text = &note.content;
+            assert_eq!(note.role, Role::System);
+            for needle in [
+                binding.provider.as_str(),
+                binding.workspace.as_str(),
+                "profile exec",
+                "/work/export/checkout",
+                "kj context info",
+            ] {
+                assert!(text.contains(needle), "bound orientation missing {needle:?}:\n{text}");
+            }
+            assert!(
+                contains_word(text, "available") && !contains_word(text, "unavailable"),
+                "bound orientation did not report an available provider:\n{text}"
+            );
+            for obsolete in ["supports only", "only pwd", ".kaishd-sentinel", "git rev-parse HEAD"] {
+                assert!(!text.contains(obsolete), "obsolete three-probe notice {obsolete:?} in:\n{text}");
+            }
+            for local_only in ["LOCAL DECOY RULES", "local-decoy.txt"] {
+                assert!(!text.contains(local_only), "bound orientation read the local decoy {local_only:?}:\n{text}");
+            }
+            let sections = crate::extract_system_prompt_sections(&blocks);
+            assert!(
+                sections.iter().all(|s| !s.contains(binding.provider.as_str())),
+                "bound orientation leaked into the cached system prompt: {sections:#?}"
+            );
+        });
+    }
+
+    /// A binding whose provider disconnected still orients by provider,
+    /// workspace and workspace-relative cwd, says it is unavailable, and never
+    /// falls back to the same-named kernel-local checkout.
+    #[test]
+    fn coder_create_bound_reports_a_disconnected_provider() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            let local = tempfile::tempdir().unwrap();
+            write_file(local.path(), "export/checkout/local-decoy.txt", "x");
+            d.kernel()
+                .mount("/work", crate::vfs::backends::LocalBackend::new(local.path()))
+                .await;
+            let (binding, jobs) =
+                register_orientation_provider(&d, "/work/export", kaijutsu_types::kaishd::Profile::Exec).await;
+            drop(jobs);
+            let ctx = bound_coder_create(&d, "bound-offline", &binding, "checkout").await;
+            let blocks = d.block_store().block_snapshots(ctx).unwrap();
+            let note = bound_orientation_note(&blocks, &binding.provider);
+            let text = &note.content;
+            assert_eq!(note.role, Role::System);
+            for needle in [
+                binding.provider.as_str(),
+                binding.workspace.as_str(),
+                "checkout",
+                "kj context info",
+            ] {
+                assert!(text.contains(needle), "disconnected orientation missing {needle:?}:\n{text}");
+            }
+            assert!(
+                contains_word(text, "unavailable") && !contains_word(text, "available"),
+                "disconnected orientation did not report an unavailable provider:\n{text}"
+            );
+            for obsolete in ["supports only", "only pwd", ".kaishd-sentinel", "git rev-parse HEAD"] {
+                assert!(!text.contains(obsolete), "obsolete three-probe notice {obsolete:?} in:\n{text}");
+            }
+            for local_only in ["/work/export", "local-decoy.txt"] {
+                assert!(
+                    !text.contains(local_only),
+                    "disconnected orientation used the local path or decoy {local_only:?}:\n{text}"
+                );
+            }
+        });
+    }
+
+    /// Positive control: an unbound coder at the local checkout loads its
+    /// AGENTS.md into the cached System/Text house-rules block. This proves
+    /// the decoy in the bound test is reachable and would be read by a local
+    /// walk if S36 did not stop for a provider binding.
+    #[test]
+    fn coder_create_house_rules_reads_local_agents_md_for_an_unbound_context() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            let local = tempfile::tempdir().unwrap();
+            write_file(
+                local.path(),
+                "export/checkout/AGENTS.md",
+                "# Local rules\n\nLOCAL DECOY RULES\n",
+            );
+            d.kernel()
+                .mount("/work", crate::vfs::backends::LocalBackend::new(local.path()))
+                .await;
+            let caller = console_caller(&d);
+            let performer = rc_performer(&d, "coder");
+            let args = [
+                s("context"),
+                s("create"),
+                s(&performer),
+                s("--name"),
+                s("local-coder"),
+                s("--cwd"),
+                s("/work/export/checkout"),
+            ];
+            let result = d.dispatch(&args, &caller).await;
+            assert!(result.is_ok(), "local create failed: {}", result.message());
+            let ctx = lookup_context_id(&d, "local-coder");
+            let blocks = d.block_store().block_snapshots(ctx).unwrap();
+            let house: Vec<_> = blocks
+                .iter()
+                .filter(|b| {
+                    b.role == Role::System
+                        && b.kind == BlockKind::Text
+                        && b.content.starts_with("<house_rules")
+                })
+                .collect();
+            assert_eq!(house.len(), 1, "expected one house-rules block: {blocks:#?}");
+            assert!(house[0].content.contains("LOCAL DECOY RULES"), "{}", house[0].content);
+            assert!(
+                house[0].content.contains("path=\"/work/export/checkout/AGENTS.md\""),
+                "{}",
+                house[0].content
+            );
+        });
+    }
+
+    /// A bound context must not load the same-named local AGENTS.md or list
+    /// the local checkout. No safe kernel-side provider file read exists for
+    /// rc scripts today, so the provider's rules are omitted rather than
+    /// substituted from the kernel host.
+    #[test]
+    fn coder_create_bound_house_rules_never_read_a_same_named_local_agents_md() {
+        crate::on_rc_thread(|| async {
+            let d = std::sync::Arc::new(test_dispatcher_rc().await);
+            d.set_self_arc();
+            let local = tempfile::tempdir().unwrap();
+            write_file(
+                local.path(),
+                "export/checkout/AGENTS.md",
+                "# Local decoy\n\nLOCAL DECOY RULES\n",
+            );
+            write_file(local.path(), "export/checkout/decoy-file.txt", "x");
+            d.kernel()
+                .mount("/work", crate::vfs::backends::LocalBackend::new(local.path()))
+                .await;
+            let (binding, _jobs) =
+                register_orientation_provider(&d, "/work/export", kaijutsu_types::kaishd::Profile::Exec).await;
+            let ctx = bound_coder_create(&d, "bound-decoy", &binding, "checkout").await;
+            let blocks = d.block_store().block_snapshots(ctx).unwrap();
+            for block in &blocks {
+                assert!(
+                    !block.content.contains("LOCAL DECOY RULES"),
+                    "bound coder read the local AGENTS.md decoy: {block:#?}"
+                );
+                assert!(
+                    !block.content.contains("decoy-file.txt"),
+                    "bound coder oriented from the local decoy checkout: {block:#?}"
+                );
+            }
+        });
+    }
+
     /// An unlabeled context without a cwd is named by its `context_id_short`
     /// (the entropy tail, not the leading timestamp slice) in the message that
     /// gives the way to set one.

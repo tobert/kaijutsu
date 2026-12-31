@@ -355,6 +355,13 @@ pub(crate) async fn statements_running_scripts(
     planned: &[PlannedStatement],
 ) -> HashSet<usize> {
     use crate::runtime::context_shell::{ContextShellInputs, ShellCwd};
+    // A literal kernel dispatch on a project cannot resolve to a script,
+    // even when the context can no longer read its project environment.
+    if matches!(crate::execution::classify_planned(planned), crate::execution::ProgramTarget::KernelKj(_))
+        && matches!(kernel.kernel_db().lock().has_project(context), Ok(true))
+    {
+        return HashSet::new();
+    }
     let Ok(inputs) = ContextShellInputs::load(kernel, context, false, ShellCwd::Context).await else {
         return planned.iter().map(|s| s.index).collect();
     };
@@ -575,13 +582,14 @@ impl Remote {
             };
             not_shown.push(format!("the text of {name}: it is on the execution provider and is not read"));
         }
-        not_shown.push(
-            "what each command name runs there, the paths and the repository state: the kernel does not look them up \
-             on the execution provider, and a script there is not pinned, so a change to it before the run is not seen"
-                .into(),
-        );
-        if planned.iter().flat_map(|s| s.plan.commands.iter()).any(|c| c.name == "git") {
-            not_shown.push("the staged diff there: the commit guard checks a commit's message and flags only".into());
+        if matches!(crate::execution::commit::planned_commit(planned), Ok(Some(_))) {
+            not_shown.push("the staged diff and repository metadata: guarded commits check the staged additions and message privately and require the reviewed tree and target at publication".into());
+        } else {
+            not_shown.push(
+                "what each command name runs there, the paths and the repository state: the kernel does not look them up \
+                 on the execution provider, and a script there is not pinned, so a change to it before the run is not seen"
+                    .into(),
+            );
         }
         let mut out =
             format!("the command runs on the execution provider, in {}\nvariables sent with it:\n", word(&self.cwd()));

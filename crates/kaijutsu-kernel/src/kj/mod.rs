@@ -17,6 +17,7 @@ pub mod attach;
 pub mod audio;
 pub(crate) mod audio_capture;
 pub mod backend;
+pub(crate) mod catalog;
 pub mod binding;
 pub mod ledger;
 pub mod block;
@@ -68,6 +69,7 @@ pub mod plan_clauses;
 pub mod play;
 pub mod policy;
 pub mod preset;
+mod project_create;
 pub mod price;
 pub mod embedding;
 pub mod vi;
@@ -798,6 +800,14 @@ impl KjDispatcher {
     /// command whose text held this exact call, so it is not asked again
     /// about anything that text showed.
     pub(crate) async fn dispatch_allowed(&self, argv: &[String], caller: &KjCaller, person_allowed: bool) -> KjResult {
+        self.dispatch_allowed_with_price_stdin(argv, caller, person_allowed, Ok(None)).await
+    }
+
+    /// Kaish may supply CSV for a price preview without adding it to argv.
+    pub(crate) async fn dispatch_allowed_with_price_stdin(
+        &self, argv: &[String], caller: &KjCaller, person_allowed: bool,
+        preview_stdin: Result<Option<Vec<u8>>, String>,
+    ) -> KjResult {
         if argv.is_empty() {
             return KjResult::Err(self.help_for(caller));
         }
@@ -968,7 +978,7 @@ impl KjDispatcher {
             return boxed(|| self.dispatch_context(&argv[1..], caller)).await;
         }
         if cmd == "workspace" || cmd == "ws" {
-            return self.dispatch_workspace(&argv[1..], caller);
+            return boxed(|| self.dispatch_workspace(&argv[1..], caller)).await;
         }
         if cmd == "preset" {
             return self.dispatch_preset(&argv[1..], caller);
@@ -976,11 +986,14 @@ impl KjDispatcher {
         if cmd == "backend" {
             return boxed(|| self.dispatch_backend(&argv[1..], caller, catalog_bypass)).await;
         }
+        if cmd == "catalog" {
+            return boxed(|| self.dispatch_catalog(&argv[1..])).await;
+        }
         if cmd == "decide" {
             return boxed(|| self.dispatch_decide(&argv[1..], caller)).await;
         }
         if cmd == "price" {
-            return boxed(|| self.dispatch_price(&argv[1..], caller)).await;
+            return boxed(|| self.dispatch_price(&argv[1..], caller, preview_stdin)).await;
         }
         if cmd == "alias" {
             return boxed(|| self.dispatch_alias(&argv[1..], caller)).await;

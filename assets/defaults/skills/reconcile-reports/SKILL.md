@@ -39,10 +39,11 @@ For real work, check that the source succeeded and the data is complete before e
 
 | Claim | Evidence to ask for |
 |---|---|
-| Reviewed | Exact source and what the reviewer inspected. A source review is not a test run. |
+| Reviewed | Exact source, reviewer family, findings and how each was resolved or left open. A source review is not a test run. |
 | Tested | Tree, selected tests, pass, fail and ignored counts. Recheck the combination when two changes meet. |
 | Merged | The intended branch contains the verified change and preserves concurrent edits. A detached commit is not a landing. |
-| Deployed | An independent operator verified the installed artifact and effective configuration, checked the running service and exercised the affected caller. A build is not a rollout. |
+| Deployable | The reviewed and tested revision can ship on its own. Any upgrade steps are known. |
+| Deployed | An independent operator verified the backup, running revision and effective configuration, then ran a smoke test through the affected caller. A build is not a rollout. |
 
 If a configuration file differs from today's default, compare it to the previous shipped versions before calling it a local edit. Use `kj skill read 'config-update'` for rc, skill, `gate.toml`, and `authority.toml` diffing. Preserve deliberate differences. Check what the upgrade actually replaces and what rollback restores, including missing files and links. A new default on disk does not prove that an existing context uses it.
 

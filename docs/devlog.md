@@ -1950,3 +1950,35 @@ payload, is now the source; a hook only says to read it.
 - **A first import replaces the old hook copies.** It excludes the prompt
   blocks the payload path wrote, which stay in history.
 - **Calls and results are paired by order**, since the log gives no call ids.
+
+## Musical games are skills (December 30)
+
+`house-band` helps a group start a tune. `second-knock` and `pass-eight`
+carry the two reader charts and the backing for *Half a Pedal* in the
+existing skill catalog. Reading an `abc` fence in a tool result put the
+backing on the Android stand. The guides keep scores in `text` fences;
+the leader publishes one take in a new `abc` fence when the players are ready.
+See [musician.md](musician.md).
+
+## Checking the commit the provider will write (December 30)
+
+The kernel hook tried to inspect the staged diff on a host that could not
+run Git. Letting the hook run a subprocess would still have checked the
+wrong checkout for a bound shell. The provider now reads its own index and
+repository metadata. The kernel checks the staged additions, destination,
+message and identities before the gate can allow a commit.
+
+- **The writer takes its identity from the provider account and the repository.**
+  The provider resolves the name and email without changing the workspace
+  shell's `HOME` or passing account settings to commands. Repository settings
+  override each field separately.
+- **An approval names one candidate.** The provider recomputes it at pickup.
+  The in-process writer checks the pending commit object and ref target before
+  publication. A stale review cannot turn into an ordinary shell command.
+- **The same command in the same context cannot open a competing ask.**
+  The first ask holds it until its receipt settles or pickup records that
+  nothing ran. The original receipt distinguishes a confirmed ref update
+  followed by an error from an update the writer could not confirm.
+
+See `docs/kaishd.md`, “Guarded commits”, for the supported command, repository
+limits and upgrade order.

@@ -10,10 +10,21 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use kaijutsu_client::{Mirrored, AttachError, AttachedSession, ParentSource, PeerConfig, SessionAttach};
+use kaijutsu_client::{Mirrored, AttachError, AttachedSession, CallError, ParentSource, PeerConfig, SessionAttach};
+use kaijutsu_client::rpc::KjExecutionResult;
 use kaijutsu_types::ContextId;
 
 use crate::RemoteState;
+
+/// The binding a managed sidecar expects to find. These IDs select what to
+/// check; the authenticated connection still needs kernel authorization.
+#[derive(Clone)]
+pub struct ManagedSession {
+    pub context: ContextId,
+    pub parent: ContextId,
+    pub agent: String,
+    pub session: String,
+}
 
 /// A subagent of a bound session, as the host names it.
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +53,10 @@ pub struct BindError {
 impl BindError {
     fn new(message: impl Into<String>) -> Self {
         Self { message: message.into(), ask_id: None }
+    }
+
+    fn managed_unverified() -> Self {
+        Self::new("Could not verify the managed sidecar session")
     }
 }
 
@@ -100,7 +115,7 @@ impl RemoteState {
     /// joined and attached as a peer, since `shell` acts as it.
     /// `recheck` asks the kernel again even on a cache hit, so a context
     /// archived under a live session is replaced; a prompt does this once a
-    /// turn.
+    /// turn. Managed sessions always check the existing binding and never replace it.
     pub async fn ensure_bound(
         &self,
         agent: &str,
@@ -108,6 +123,23 @@ impl RemoteState {
         subagent: Option<Subagent<'_>>,
         recheck: bool,
     ) -> Result<Bound, BindError> {
+        if let Some(pin) = &self.managed_session {
+            if agent != pin.agent || session_id != pin.session || subagent.is_some() {
+                return Err(BindError::managed_unverified());
+            }
+            self.await_connected().await;
+            let _bind = self.bindings.lock().await;
+            let epoch = self.actor.connection_epoch();
+            let bound = self.verify_managed_session(pin).await?;
+            if self.actor.connection_epoch() != epoch {
+                return Err(BindError::managed_unverified());
+            }
+            self.activate(&bound).await.map_err(|_| BindError::managed_unverified())?;
+            if self.actor.connection_epoch() != epoch {
+                return Err(BindError::managed_unverified());
+            }
+            return Ok(bound);
+        }
         if session_id.trim().is_empty() {
             return Err(BindError::new("no session id to bind"));
         }
@@ -264,6 +296,34 @@ impl RemoteState {
         }
     }
 
+    /// Read the expected context through the same authorization as `kj session show`.
+    /// A missing or different binding must not fall through to session attach.
+    pub(crate) async fn verify_managed_session(&self, pin: &ManagedSession) -> Result<Bound, BindError> {
+        let expected = pin.context.to_hex();
+        let epoch = self.actor.connection_epoch();
+        let result = self.show_binding(pin.parent, expected.clone()).await
+            .map_err(|_| BindError::managed_unverified())?;
+        let data = result.data.as_ref().ok_or_else(BindError::managed_unverified)?;
+        // `show` also accepts a session name, so check the returned row, not
+        // just the exit code. The context form avoids splitting session IDs on `/`.
+        if self.actor.connection_epoch() != epoch
+            || result.exit_code != 0
+            || data.get("live").and_then(serde_json::Value::as_bool) != Some(true)
+            || data.get("context_id").and_then(serde_json::Value::as_str) != Some(expected.as_str())
+            || data.get("agent").and_then(serde_json::Value::as_str) != Some(pin.agent.as_str())
+            || data.get("session_id").and_then(serde_json::Value::as_str) != Some(pin.session.as_str())
+            || !data.get("subagent_id").is_some_and(serde_json::Value::is_null)
+        {
+            return Err(BindError::managed_unverified());
+        }
+        Self::bound_from(data).map_err(|_| BindError::managed_unverified())
+    }
+
+    async fn show_binding(&self, from: ContextId, target: String) -> Result<KjExecutionResult, CallError> {
+        let argv = vec!["session".to_string(), "show".to_string(), target];
+        self.actor.execute_kj_quiet(from, argv).await
+    }
+
     /// What the kernel holds for a session this connection has not cached:
     /// `None` when it was never bound, else its context if still live.
     pub(crate) async fn kernel_session(&self, agent: &str, session_id: &str) -> Result<Option<Option<Bound>>, String> {
@@ -276,8 +336,8 @@ impl RemoteState {
     async fn kernel_bindings(&self, agent: &str, session_id: &str) -> Result<Option<(Option<Bound>, Vec<Bound>)>, String> {
         let contexts = self.actor.list_contexts().await.map_err(|e| format!("could not list contexts: {e}"))?;
         let from = kaijutsu_client::choose_parent(self.parent.as_deref(), &contexts)?;
-        let argv = vec!["session".to_string(), "show".to_string(), format!("{agent}/{session_id}")];
-        let result = self.actor.execute_kj_quiet(from.context_id, argv).await.map_err(|e| format!("kj session show failed: {e}"))?;
+        let result = self.show_binding(from.context_id, format!("{agent}/{session_id}"))
+            .await.map_err(|e| format!("kj session show failed: {e}"))?;
         if result.exit_code != 0 {
             let detail = if result.stderr.trim().is_empty() { &result.stdout } else { &result.stderr };
             if detail.contains("no binding") {

@@ -25,6 +25,7 @@ mod reviewer_wake_regression;
 mod refusal_ask;
 pub mod held_asks;
 pub(crate) mod remote_run;
+pub(crate) mod commit_guard;
 pub(crate) mod completion_notice;
 pub(crate) mod selection_wake;
 pub mod sidecar;

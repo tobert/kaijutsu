@@ -647,7 +647,7 @@ impl KjDispatcher {
                 db.copy_context_env(predecessor.context_id, successor_id)?;
                 db.copy_context_egress(predecessor.context_id, successor_id)?;
                 db.copy_context_controls(predecessor.context_id, successor_id)?;
-                db.copy_context_execution(predecessor.context_id, successor_id)?;
+                db.copy_context_execution_and_project(predecessor.context_id, successor_id)?;
                 db.set_context_env(successor_id, "ROTATED_FROM", &predecessor.context_id.to_hex())?;
                 db.record_rotation_start(predecessor.context_id, successor_id)?;
                 // The env copy carries a predecessor's own mark; only a

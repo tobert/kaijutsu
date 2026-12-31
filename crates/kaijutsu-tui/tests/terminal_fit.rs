@@ -510,6 +510,81 @@ fn the_wheel_as_arrows_leaves_the_tail_and_q_returns() {
     assert!(back, "q did not return to the tail: {}", session.dump("after q"));
 }
 
+/// The wheel scrolls a live INSERT draft's transcript without moving the
+/// cursor: a given long single-line draft soft-wraps, `j` still edits its end
+/// while earlier transcript rows stay visible, and `Esc` returns live/normal.
+#[test]
+fn wheel_as_arrows_scrolls_while_editing_a_long_wrapped_draft_then_esc_returns_live_normal() {
+    let _serial = serial();
+    let (_server, _key_dir, session) = spawn_session(24, 80);
+    wait_for_attach(&session);
+    fill_transcript(&session);
+
+    let transcript_of = |rows: &[String]| -> Vec<String> {
+        let end = compose_row(rows).expect("compose row") - 1;
+        rows[..end].iter().map(|l| l.trim_end().to_string()).collect()
+    };
+
+    // One logical line, wider than the screen, typed in INSERT.
+    let draft = format!("{}drafttail", "a".repeat(120));
+    session.send(&format!("i{draft}"));
+    let inserted = session.wait_until(Duration::from_secs(5), |screen| {
+        screen_contains_str(screen, "drafttail") && screen_contains_str(screen, "│  INSERT")
+    });
+    assert!(inserted, "the long INSERT draft never landed: {}", session.dump("long draft"));
+    let rows = session.screen_text();
+    let prompt = compose_row(&rows).expect("compose row");
+    assert!(
+        rows[prompt + 1].contains("drafttail"),
+        "the single-line draft did not soft-wrap: {}",
+        session.dump("long draft")
+    );
+    let tail = transcript_of(&rows);
+    let before = tail.clone();
+
+    wheel_up(&session);
+    let three = session.wait_until(Duration::from_secs(5), |screen| {
+        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+        rows_shifted_up(&before, &transcript_of(&rows)) == Some(3)
+    });
+    assert!(
+        three,
+        "the wheel did not show earlier transcript rows while editing: {}",
+        session.dump("wheel while editing")
+    );
+    let scrolled = transcript_of(&session.screen_text());
+    assert!(
+        session.screen_text().iter().any(|l| l.contains("drafttail")),
+        "the draft is still drawn while scrolled: {}",
+        session.dump("wheel while editing")
+    );
+
+    // `j` is a copy-mode motion, but the draft still owns the keyboard.
+    session.send("j");
+    let typed_j = session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "drafttailj"));
+    assert!(typed_j, "j did not edit the draft at its existing point: {}", session.dump("after j"));
+    assert_eq!(
+        transcript_of(&session.screen_text()),
+        scrolled,
+        "typing j moved or snapped the transcript: {}",
+        session.dump("after j")
+    );
+
+    session.send("\x1b");
+    let live_normal = session.wait_until(Duration::from_secs(5), |screen| {
+        if !screen_contains_str(screen, "│  NORMAL") {
+            return false;
+        }
+        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+        transcript_of(&rows) == tail
+    });
+    assert!(
+        live_normal,
+        "Esc did not return to the live tail in normal mode: {}",
+        session.dump("after Esc")
+    );
+}
+
 /// `Space` snaps back to the tail without marking, and keys after it type at the tail.
 #[test]
 fn space_snaps_to_the_tail_and_typing_lands_in_the_draft() {

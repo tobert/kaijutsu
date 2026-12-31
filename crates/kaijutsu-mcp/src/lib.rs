@@ -418,6 +418,8 @@ pub struct RemoteState {
     /// Sessions bound on this connection; held for a whole bind so two
     /// callers cannot attach the same session twice.
     pub(crate) bindings: Arc<tokio::sync::Mutex<session_binding::SessionBindings>>,
+    /// A managed sidecar may only use its existing, verified binding.
+    managed_session: Option<session_binding::ManagedSession>,
     /// The context new sessions are attached from, by label or id. `None`
     /// chooses the kernel's only live root (`kaijutsu_client::choose_parent`).
     pub parent: Option<String>,
@@ -759,6 +761,7 @@ impl KaijutsuMcp {
                 change: watch::channel(0u64).0,
                 joined: Arc::new(tokio::sync::RwLock::new(None)),
                 bindings: Arc::default(),
+                managed_session: None,
                 parent: None,
                 character: None,
                 subscriptions: subscriptions.clone(),
@@ -809,14 +812,29 @@ impl KaijutsuMcp {
         }
     }
 
-    /// Best-effort interrupt of the joined remote context when a shell call or task is cancelled.
+    /// Best-effort interrupt of an unmanaged bridge's joined context when a shell call is canceled.
     async fn best_effort_interrupt_joined(&self) {
-        if let Some(remote) = self.remote()
-            && let Some(ctx_id) = remote.joined.read().await.as_ref().map(|j| j.context_id)
-            && let Err(e) = remote.actor.interrupt_context(ctx_id, false).await
-        {
+        let Some(remote) = self.remote() else { return };
+        // A managed binding identifies the context, not the shell request's
+        // work. Cancel only the MCP call: this neither recalls submitted work
+        // nor authorizes a retry. A context interrupt could stop another turn.
+        if remote.managed_session.is_some() {
+            return;
+        }
+        let Some(ctx_id) = remote.joined.read().await.as_ref().map(|j| j.context_id) else { return };
+        if let Err(e) = remote.actor.interrupt_context(ctx_id, false).await {
             tracing::debug!(context_id = %ctx_id, "best-effort interrupt on cancel failed: {e}");
         }
+    }
+
+    /// Require a remote bridge to use the sidecar's existing binding, rather
+    /// than letting it create or replace a session context.
+    pub fn with_managed_session(mut self, pin: session_binding::ManagedSession) -> anyhow::Result<Self> {
+        let Backend::Remote(ref mut remote) = self.backend else {
+            anyhow::bail!("Managed sidecar MCP requires a remote server");
+        };
+        remote.managed_session = Some(pin);
+        Ok(self)
     }
 
     /// Name the context new sessions are attached from.
@@ -1000,6 +1018,10 @@ impl KaijutsuMcp {
         let Some(remote) = self.remote() else {
             return Err("Error: not connected to server".to_string());
         };
+        if let Some(pin) = &remote.managed_session {
+            return remote.ensure_bound(&pin.agent, &pin.session, None, true).await
+                .map_err(|e| e.message);
+        }
         let (agent, session_id) = self.session_identity()?;
         remote
             .ensure_bound(&agent, &session_id, None, false)
@@ -2070,9 +2092,17 @@ impl ServerHandler for KaijutsuMcp {
         let _inflight_guard = self.register_inflight(context.id.clone(), cancel_token.clone());
 
         let is_shell = request.name == "shell";
-        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let call = async {
+            if !is_shell && self.remote().is_some_and(|remote| remote.managed_session.is_some())
+                && let Err(error) = self.bind_own_session().await
+            {
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![ContentBlock::text(error)])));
+            }
+            let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+            self.tool_router.call(tcc).await
+        };
         tokio::select! {
-            res = self.tool_router.call(tcc) => res,
+            res = call => res,
             _ = cancel_token.cancelled() => {
                 if is_shell {
                     self.best_effort_interrupt_joined().await;
@@ -2373,6 +2403,13 @@ impl ServerHandler for KaijutsuMcp {
         if let Some(sub_uri) = SubscriptionUri::parse(uri) {
             match sub_uri {
                 SubscriptionUri::Drift(ctx_id) => {
+                    // Unlike other resource reads, this consumes queued drifts.
+                    if let Some(pin) = self.remote().and_then(|remote| remote.managed_session.as_ref()) {
+                        if ctx_id != pin.context {
+                            return Err(McpError::invalid_params("Drift is not for the managed sidecar context", None));
+                        }
+                        self.bind_own_session().await.map_err(|error| McpError::internal_error(error, None))?;
+                    }
                     let drifts: Vec<DriftRecord> = match self.remote() {
                         Some(remote) => {
                             let queue = remote.actor.drift_queue().await.map_err(|e| {
@@ -2802,6 +2839,87 @@ mod tests {
     }
 
     use kaijutsu_types::ContextId;
+
+    #[tokio::test]
+    async fn managed_shell_cancel_before_submit_does_not_call_the_kernel_again() {
+        use kaijutsu_client::ConnectionStatus;
+        use rmcp::model::CallToolRequestParams;
+        use std::time::Duration;
+
+        let (server_io, _client_io) = tokio::io::duplex(4096);
+        let service = rmcp::service::serve_directly::<RoleServer, _, _, _, _>(KaijutsuMcp::new(), server_io, None);
+        for managed in [true, false] {
+            let context_id = ContextId::new();
+            let (actor, mut commands, status) = ActorHandle::with_status_for_test();
+            status.send_replace(ConnectionStatus::Connected {
+                kernel_id: kaijutsu_types::KernelId::new(), context_id: Some(context_id), since_ms: 0,
+            });
+            let mut mcp = KaijutsuMcp::new();
+            mcp.backend = Backend::Remote(RemoteState {
+                actor,
+                change: watch::channel(0).0,
+                // A prior call joined this context; the shell being canceled has not submitted yet.
+                joined: Arc::new(tokio::sync::RwLock::new(Some(JoinedContext {
+                    context_id,
+                    label: "agent".into(),
+                    _pulse_task: Arc::new(AbortOnDrop(tokio::spawn(std::future::pending::<()>()).abort_handle())),
+                }))),
+                bindings: Arc::default(),
+                managed_session: None,
+                parent: None,
+                character: None,
+                subscriptions: mcp.subscriptions.clone(),
+            });
+            if managed {
+                mcp = mcp.with_managed_session(session_binding::ManagedSession {
+                    context: context_id, parent: ContextId::new(), agent: "agy-acp".into(), session: "fixture".into(),
+                }).unwrap();
+            } else {
+                *mcp.agent_name.lock().unwrap() = Some("claude-code".into());
+                *mcp.session_id.lock().unwrap() = Some("fixture".into());
+            }
+
+            let request = CallToolRequestParams::new("shell").with_arguments(
+                serde_json::Map::from_iter([("command".into(), serde_json::json!("echo fixture"))]),
+            );
+            let context = RequestContext::new(RequestId::Number(1), service.peer().clone());
+            let cancel = context.ct.clone();
+            let mut call = std::pin::pin!(ServerHandler::call_tool(&mcp, request, context));
+            let _binding = tokio::select! {
+                cmd = commands.recv() => cmd.expect("binding RPC"),
+                result = &mut call => panic!("shell returned before its binding RPC: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("shell did not try to bind"),
+            };
+            cancel.cancel();
+
+            if !managed {
+                // The legacy bridge still attempts an interrupt; dropping the command ends its best-effort wait.
+                let interrupt = tokio::select! {
+                    cmd = commands.recv() => cmd.expect("legacy interrupt RPC"),
+                    result = &mut call => panic!("legacy cancel returned without interrupting: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("legacy cancel did not try to interrupt"),
+                };
+                drop(interrupt);
+            }
+            let result = tokio::select! {
+                biased;
+                _ = commands.recv() => panic!("unexpected kernel RPC after cancel (managed={managed})"),
+                result = &mut call => result.unwrap(),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("cancel waited for the kernel (managed={managed})"),
+            };
+            let CallToolResponse::Complete(result) = result else {
+                panic!("expected a complete cancellation response")
+            };
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(content_text(&result), "Request cancelled");
+            tokio::select! {
+                biased;
+                _ = commands.recv() => panic!("cancel left a queued kernel RPC (managed={managed})"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        service.cancel().await.unwrap();
+    }
 
     #[tokio::test]
     async fn tool_reads_hide_drafts_but_compose_queries_retain_them() {

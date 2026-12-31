@@ -174,6 +174,7 @@ pub use llm::{
     hydrate_from_blocks,
     resolve_media_blocks_from_cas,
     // System prompt assembly
+    ProjectFact,
     SituationalContext,
     SupervisorFact,
     CharacterIdentity,

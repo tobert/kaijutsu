@@ -166,6 +166,7 @@ impl KernelDb {
             // added to the character while the worker was asleep.
             let mut binding = db.get_context_binding(previous)?.unwrap_or_default();
             insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: checkpoint.performer, supervisor: Some(parent) })?;
+            db.restore_sleep_project(previous, next)?;
             db.copy_binding_revocations(previous, next)?;
             db.copy_binding_activations(previous, next)?;
             if let Some(table) = db.placement_authority_for(checkpoint.performer, ContextPlacement::Kernel)? {

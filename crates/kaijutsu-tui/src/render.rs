@@ -499,10 +499,11 @@ pub fn transcript_window(app: &mut App, width: u16, height: u16) -> Vec<Line<'st
     if let Some((block, shown)) = edge {
         record_edge(app, block, shown);
     }
-    // The reader's line, the marked range and the search matches are painted
-    // onto the rows the window drew: the terminal's own cursor is hidden
-    // while the view is off the tail.
-    if let Some(scrolled) = app.scrolled() {
+    // Compose focus keeps the terminal cursor on the draft. Only copy mode
+    // paints the reader's cursor, marked range, and search matches.
+    if app.scroll_focus() == Some(crate::copy::Focus::Copy)
+        && let Some(scrolled) = app.scrolled()
+    {
         scrolled.decorate(start, &mut lines, &palette);
     }
     lines
@@ -773,6 +774,8 @@ pub fn band_frame(app: &mut App, width: u16, now_millis: u64, armed: bool) -> Ba
         cursor_row = u16::try_from(usize::from(cursor_row) - start).unwrap_or(0);
     }
 
+    let focus = app.scroll_focus();
+    let copy = app.scrolled().filter(|_| focus == Some(crate::copy::Focus::Copy));
     // While `Ctrl+A` is pending the legend takes the compose row rather than
     // covering the status line's seat digits.
     let cursor = if armed {
@@ -785,18 +788,24 @@ pub fn band_frame(app: &mut App, width: u16, now_millis: u64, armed: bool) -> Ba
         // to the draft.
         let first = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         lines.extend(input);
-        // The draft stays drawn and live while the transcript is scrolled —
-        // typing snaps, so it never changes there — but the terminal's
-        // cursor is hidden, because the keys are the transcript's.
-        (!overlay_holds_keys(app) && app.following())
+        (!overlay_holds_keys(app) && copy.is_none())
             .then_some((first.saturating_add(cursor_row), cursor_col))
     };
-    // Off the tail the status row is the scrolled view's own: the position,
-    // the keys, and the search prompt while one is being typed. One row
-    // changes; the rest of the band is what it always was.
-    lines.push(match app.scrolled() {
-        Some(scrolled) => scrolled.hint_line(width, &palette),
-        None => status_line(&app.status_model(now_millis), width, &palette),
+    lines.push(match copy {
+        Some(view) => view.hint_line(width, &palette),
+        None => {
+            // Keep compose status and notices while the transcript is held.
+            let model = app.status_model(now_millis);
+            let held = "held · ";
+            let label_width = held.chars().count() as u16;
+            if focus == Some(crate::copy::Focus::Compose) && model.notice.is_none() && width >= 40 {
+                let mut line = status_line(&model, width - label_width, &palette);
+                line.spans.insert(0, ratatui::text::Span::styled(held, palette.status_bar()));
+                line
+            } else {
+                status_line(&model, width, &palette)
+            }
+        }
     });
     BandFrame { lines, cursor }
 }

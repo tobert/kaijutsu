@@ -769,8 +769,66 @@ async fn the_longest_mount_decides_where_writes_land() {
         let (code, _) = sh(&m.ws, true, &program).await;
         assert_ne!(code, 0, "{program} must be refused on a read-only call");
     }
+    let (code, out) = sh(&m.ws, true, "/usr/bin/true").await;
+    assert_ne!(code, 0, "a read-only call on an exec provider must refuse native execution: {out}");
     let (code, _) = sh(&m.ws, false, &format!("cd {b}/docs")).await;
     assert_ne!(code, 0, "cd stays inside the root");
+}
+
+#[tokio::test]
+async fn read_only_request_on_exec_provider_allows_reads_but_not_native_exec_or_writes() {
+    let m = mounted();
+    let (code, out) = sh(&m.ws, false, "/usr/bin/id").await;
+    assert_eq!(code, 0, "native command failed in Exec mode: {out}");
+    assert!(out.contains("uid="), "{out}");
+    let (code, out) = sh(&m.ws, true, "/usr/bin/id").await;
+    assert_ne!(code, 0, "read-only request ran the native command: {out}");
+    assert!(!out.contains("uid="), "{out}");
+
+    let (code, out) = sh(&m.ws, true, "cat src/a.txt").await;
+    assert_eq!(code, 0, "read-only request could not read the file: {out}");
+    assert_eq!(out.trim(), "in root");
+    let write = "echo changed > src/a.txt";
+    let (code, out) = sh(&m.ws, true, write).await;
+    assert_ne!(code, 0, "read-only request wrote the file: {out}");
+    let path = m.base.join("work/src/a.txt");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "in root\n");
+    let (code, out) = sh(&m.ws, false, write).await;
+    assert_eq!(code, 0, "write control failed in Exec mode: {out}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "changed\n");
+}
+
+#[tokio::test]
+async fn initial_cwd_uses_the_provider_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("project docs")).unwrap();
+    fs::create_dir(root.join("hidden")).unwrap();
+    fs::write(root.join("notes.txt"), "notes\n").unwrap();
+    symlink("project docs", root.join("alias")).unwrap();
+    let spec = MountSpec { hidden: vec![root.join("hidden")], ..Default::default() };
+    let ws = Arc::new(Workspace::with_mounts(&root, &spec, false).unwrap());
+    let run = |cwd: &str| {
+        execute_kaish(
+            Arc::clone(&ws),
+            ConfinementHandle::noop_for_tests(),
+            Profile::Exec,
+            make_req("cwd", cwd, "pwd"),
+            CancellationToken::new(),
+        )
+    };
+
+    let RunKaishReply::Completed(o) = run("./project docs/").await else {
+        panic!("expected a directory under the export to be accepted");
+    };
+    assert_eq!(o.exit_code, 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.cwd, "project docs");
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), root.join("project docs").display().to_string());
+
+    for cwd in ["/work/project", "../project", "missing", "notes.txt", "hidden", "alias"] {
+        let reply = run(cwd).await;
+        assert!(matches!(&reply, RunKaishReply::Rejected(r) if r.reason == RejectReason::InvalidCwd), "{cwd}: {reply:?}");
+    }
 }
 
 #[tokio::test]

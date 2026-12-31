@@ -202,10 +202,11 @@ impl EmbeddedKaish {
         } = identity;
         // Work a person installed: what the context stores is data to it.
         let installed_script = matches!(&policy, ShellPolicy::Rc(_) | ShellPolicy::Hook);
-        // An installed script runs in the kernel even when the context's own
-        // commands run on a provider.
+        // Installed scripts run in the kernel. A project without a provider
+        // must not lend them a local checkout or its stored exports either.
         let bound_script = if installed_script {
-            dispatcher.kernel_db().lock().execution_binding(context_id)?.is_some()
+            let db = dispatcher.kernel_db().lock();
+            db.has_project(context_id)? || db.execution_binding(context_id)?.is_some()
         } else {
             dispatcher.kernel_db().lock().require_local_execution(context_id)?;
             false

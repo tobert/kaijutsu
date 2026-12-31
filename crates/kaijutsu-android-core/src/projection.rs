@@ -866,6 +866,54 @@ mod tests {
     }
 
     #[test]
+    fn shipped_jam_guides_only_project_a_score_when_a_take_is_published() {
+        let ctx = ContextId::new();
+        let seed = |slug: &str| {
+            kaijutsu_kernel::seed_skills::seed_body(&format!("/config/skills/{slug}/SKILL.md"))
+                .unwrap_or_else(|| panic!("missing shipped skill: {slug}"))
+        };
+        let mut projector = MobileTranscriptProjector::default();
+        let mut seq = 0;
+        for slug in ["house-band", "second-knock", "pass-eight"] {
+            for content_type in [ContentType::Markdown, ContentType::Plain] {
+                seq += 1;
+                let mut block =
+                    mk_block(ctx, seq, Role::Tool, BlockKind::ToolResult, Status::Done, seed(slug));
+                block.content_type = content_type;
+                let projected = projector.project(ctx, std::slice::from_ref(&block));
+                assert!(
+                    !projected[0].visuals.iter().any(|visual| matches!(visual, MobileVisual::AbcScore { .. })),
+                    "{slug} ({content_type:?}) became an ABC visual",
+                );
+            }
+        }
+
+        let mut takes = Vec::new();
+        for block in seed("second-knock").split("\n```text\n").skip(1).filter(|s| s.trim_start().starts_with("X:")) {
+            let (abc, _) = block.split_once("\n```").expect("closing score fence");
+            let published = format!("```abc\n{abc}\n```\n");
+            seq += 1;
+            let mut block = mk_block(ctx, seq, Role::Model, BlockKind::Text, Status::Done, &published);
+            block.content_type = ContentType::Markdown;
+            takes.push(block);
+        }
+        assert_eq!(takes.len(), 2);
+        let projected = projector.project(ctx, &takes);
+        assert_eq!(projected.len(), 2, "both published takes project as separate messages");
+        let mut titles = Vec::new();
+        for (view, take) in projected.iter().zip(&takes) {
+            assert_eq!(view.id, take.id.to_key());
+            let [MobileVisual::AbcScore { source, title, tune_count: 1, .. }] = view.visuals.as_slice() else {
+                panic!("second-knock take did not project as one ABC tune");
+            };
+            assert!(!title.is_empty() && title != "Score", "second-knock take needs a title");
+            assert_eq!(kaijutsu_abc::parse(source).value[0].voices.len(), 2);
+            titles.push(title.clone());
+        }
+        assert_ne!(titles[0], titles[1], "second-knock takes need distinct titles");
+    }
+
+    #[test]
     fn extract_visuals_detects_cas_image_svg_and_abc() {
         let ctx = ContextId::new();
         let hash = "abcdef0123456789abcdef0123456789";

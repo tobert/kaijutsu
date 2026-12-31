@@ -141,6 +141,42 @@ fn a_database_at_the_floor_opens_unchanged() {
     }
 }
 
+#[test]
+fn path_only_workspaces_gain_no_project_or_membership_on_open() {
+    // Drop children first so both fixtures also work after they gain project rows.
+    let projects = ["context_project", "workspace_project_place", "workspace_project_use", "workspace_projects"];
+    for (name, sql) in [("floor", FLOOR), ("upgraded", include_str!("floor_upgraded.sql"))] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel.db");
+        load(&path, sql);
+        let raw = Connection::open(&path).unwrap();
+        for table in projects {
+            raw.execute_batch(&format!("DROP TABLE IF EXISTS {table}")).unwrap();
+        }
+        raw.execute_batch(
+            "INSERT INTO workspaces (workspace_id, label, created_by) VALUES (randomblob(16), 'legacy-checkout', randomblob(16));
+             INSERT INTO workspace_paths (workspace_id, path, read_only)
+                 SELECT workspace_id, '/work/checkout', 1 FROM workspaces WHERE label = 'legacy-checkout';",
+        ).unwrap();
+        let before = kept(&raw);
+        drop(raw);
+
+        for _ in 0..2 {
+            let db = KernelDb::open(&path).unwrap();
+            for table in projects {
+                assert!(KernelDb::has_table(&db.conn, table).unwrap(), "{name}: opening must create {table}");
+                let count: i64 = db.conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+                assert_eq!(count, 0, "{name}: opening must not populate {table}");
+            }
+        }
+        let after = Connection::open(&path).unwrap();
+        for table in projects {
+            after.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+        }
+        assert_eq!(kept(&after), before, "{name}: existing rows and schema must survive");
+    }
+}
+
 /// A database from before `approval_person_asks` gains it on opening and
 /// keeps everything else.
 #[test]

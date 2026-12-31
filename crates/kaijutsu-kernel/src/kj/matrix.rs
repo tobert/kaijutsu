@@ -471,6 +471,8 @@ pub(crate) const VERB_MATRIX: &[VerbSpec] = &[
     v!("cas put",  Write, OwnContext,  CapExpr::Cap(CapToken::Operator), Open, GF::None),
     v!("cas rm",   Write, OwnContext,  CapExpr::Cap(CapToken::Operator), Open, GF::None),
 
+    v!("catalog audit", Read, OwnContext, HOUSE_OR_CATALOG, Open, GF::None),
+
     // cc (house / cc)
     v!("cc list", Read,  OwnContext, CapExpr::Any(&[HOUSE, CC]), Open, GF::None),
     v!("cc send", Write, OwnContext, CapExpr::Any(&[HOUSE, CC]), Open, GF::None),
@@ -774,8 +776,12 @@ pub(crate) const VERB_MATRIX: &[VerbSpec] = &[
     v!("workspace add",    Write,   OwnContext, CapExpr::Cap(CapToken::Operator), Open, GF::None),
     v!("workspace bind",   Write,   OwnContext, CapExpr::Cap(CapToken::Operator), Open, GF::None),
     v!("workspace create", Write,   OwnContext, CapExpr::Cap(CapToken::Operator), Open, GF::None),
+    v!("workspace exports", Read,   OwnContext, CapExpr::Cap(CapToken::Operator), Open, GF::None),
+    v!("workspace grant",  Write,   OwnContext, CapExpr::Cap(CapToken::Operator), Open, GF::None),
     v!("workspace list",   Read,    OwnContext, OPEN,                             Open, GF::None),
+    v!("workspace project", Write,  OwnContext, CapExpr::Cap(CapToken::Operator), Open, GF::None),
     v!("workspace remove", Destroy, OwnContext, CapExpr::Cap(CapToken::Operator), Open, GF::None),
+    v!("workspace revoke", Write,   OwnContext, CapExpr::Cap(CapToken::Operator), Open, GF::None),
     v!("workspace show",   Read,    OwnContext, OPEN,                             Open, GF::None),
 
     // xr (worker — do not edit kj/xr.rs)

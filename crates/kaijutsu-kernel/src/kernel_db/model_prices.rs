@@ -128,6 +128,8 @@ fn read_tool_price(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolPriceRow> {
     })
 }
 
+const EFFECTIVE_PRICE_ORDER: &str = "effective_from DESC, price_id DESC";
+
 const PRICE_COLUMNS: &str = "price_id, provider, model, effective_from, input_micros,
     output_micros, cache_read_micros, cache_write_5m_micros, cache_write_1h_micros,
     source, set_by, created_at";
@@ -202,9 +204,24 @@ impl KernelDb {
         let sql = format!(
             "SELECT {PRICE_COLUMNS} FROM model_prices
              WHERE provider = ?1 AND model = ?2 AND effective_from <= ?3
-             ORDER BY effective_from DESC, price_id DESC LIMIT 1"
+             ORDER BY {EFFECTIVE_PRICE_ORDER} LIMIT 1"
         );
         Ok(self.conn.query_row(&sql, params![provider, model, at], read_price).optional()?)
+    }
+
+    /// Prices in force at one time, without handing the caller any history.
+    pub(crate) fn effective_model_prices(&self, at: i64) -> KernelDbResult<Vec<ModelPriceRow>> {
+        let sql = format!(
+            "SELECT {PRICE_COLUMNS} FROM (
+                SELECT {PRICE_COLUMNS}, ROW_NUMBER() OVER (
+                    PARTITION BY provider, model ORDER BY {EFFECTIVE_PRICE_ORDER}
+                ) AS rank
+                FROM model_prices WHERE effective_from <= ?1
+             ) WHERE rank = 1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![at], read_price)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Every price, oldest first, optionally narrowed to one model.

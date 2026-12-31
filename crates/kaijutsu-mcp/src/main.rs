@@ -30,11 +30,14 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt};
 
 use kaijutsu_client::{HostKeyArgs, KeyArgs, KeySource};
 use kaijutsu_mcp::KaijutsuMcp;
+use kaijutsu_mcp::session_binding::ManagedSession;
 use kaijutsu_mcp::hook_listener::{
     HookListener, default_socket_path, hook_client_socket_path, send_hook_event,
     sweep_stale_sockets,
 };
-use kaijutsu_types::timeout::tiers;
+use kaijutsu_types::{ContextId, timeout::tiers};
+
+const SIDECAR_CONTEXT_ENV: &str = "KAIJUTSU_SIDECAR_CONTEXT";
 
 /// MCP server exposing the kaijutsu kernel.
 #[derive(Parser, Debug)]
@@ -169,6 +172,9 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Some(Command::Hook(_)) if std::env::var_os(SIDECAR_CONTEXT_ENV).is_some() => {
+            anyhow::bail!("Managed sidecar MCP does not use hooks");
+        }
         Some(Command::Hook(args)) => run_hook_client(args).await,
         Some(Command::Pane(command)) => kaijutsu_mcp::pane::run(command),
         None => run_serve(cli.serve).await,
@@ -177,38 +183,19 @@ async fn main() -> Result<()> {
 
 /// MCP stdio server + hook socket listener.
 async fn run_serve(args: ServeArgs) -> Result<()> {
+    let managed = managed_session(&args)?;
     let key_source = args.key.key_source()?;
     let host_key_policy = args.host_key.host_key_policy()?;
-    let origin_kernel_env = std::env::var("KAIJUTSU_ORIGIN_KERNEL").ok();
-    let origin_kernel = origin_kernel_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let raw_session = args
-        .session
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            std::env::var("KAIJUTSU_SESSION")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        });
-    let env_agent = std::env::var("KAIJUTSU_AGENT").ok();
-    let explicit_agent = resolve_explicit_agent(args.agent.as_deref(), env_agent.as_deref());
-    let peer_cfg = resolve_peer_config(
-        args.peer.as_deref(),
-        origin_kernel,
-        raw_session,
-        explicit_agent,
-    )?;
+    let peer_cfg = if managed.is_some() {
+        PeerConfig::default()
+    } else {
+        unmanaged_peer_config(&args)?
+    };
 
     // Detect the hosting agent (Claude Code, etc.). Its session id is not
     // read here: it comes from a hook event or Claude Code's descriptor,
     // both of which follow `/clear`.
-    let agent = kaijutsu_agent_tools::detect();
+    let agent = managed.is_none().then(kaijutsu_agent_tools::detect).flatten();
     let detected_agent_name = agent.as_ref().map(|a| a.agent_name());
     if let Some(name) = detected_agent_name {
         tracing::info!(agent = name, "Detected hosting agent");
@@ -217,7 +204,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     // Cap'n Proto RPC requires LocalSet for !Send types
     let local_set = tokio::task::LocalSet::new();
     local_set.run_until(async {
-        let pinned_session = peer_cfg.session.is_some();
+        let pinned_session = managed.is_some() || peer_cfg.session.is_some();
         let mcp = if args.connect {
             let ssh_dir = dirs::home_dir().map(|home| home.join(".ssh"));
             if let Some(warning) = personal_key_warning(&key_source, ssh_dir.as_deref()) {
@@ -244,19 +231,24 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 agent_name,
                 key_source.clone(),
                 host_key_policy.clone(),
-            )
-            .with_parent(args.parent.clone().or_else(|| {
-                std::env::var("KAIJUTSU_PARENT").ok().filter(|value| !value.trim().is_empty())
-            }))
-            .with_character(args.character.clone().or_else(|| {
-                std::env::var("KAIJUTSU_CHARACTER").ok().filter(|value| !value.trim().is_empty())
-            }))
-            // A script reads the envelope; an agent host's model reads text.
-            .with_structured_output(structured_output);
-            if let Some(label) = &peer_cfg.peer_label {
-                server = server.with_peer_label(label);
+            );
+            if let Some(pin) = managed {
+                server.with_managed_session(pin)?.with_structured_output(false)
+            } else {
+                server = server
+                    .with_parent(args.parent.clone().or_else(|| {
+                        std::env::var("KAIJUTSU_PARENT").ok().filter(|value| !value.trim().is_empty())
+                    }))
+                    .with_character(args.character.clone().or_else(|| {
+                        std::env::var("KAIJUTSU_CHARACTER").ok().filter(|value| !value.trim().is_empty())
+                    }))
+                    // A script reads the envelope; an agent host's model reads text.
+                    .with_structured_output(structured_output);
+                if let Some(label) = &peer_cfg.peer_label {
+                    server = server.with_peer_label(label);
+                }
+                server
             }
-            server
         } else {
             tracing::info!("Starting with in-memory store");
             let mut server = KaijutsuMcp::new();
@@ -527,11 +519,78 @@ fn should_bind_hook_socket(pinned_session: bool, explicit_hook_socket: Option<&P
     explicit_hook_socket.is_some() || !pinned_session
 }
 
+fn managed_env_text(name: &str) -> Result<Option<String>> {
+    std::env::var_os(name).map(|value| {
+        let value = value.into_string().map_err(|_| anyhow::anyhow!("{name} must be UTF-8"))?;
+        anyhow::ensure!(!value.trim().is_empty(), "{name} must not be empty");
+        Ok(value)
+    }).transpose()
+}
+
+fn full_context_id(value: &str) -> Option<ContextId> {
+    if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    ContextId::parse(value).ok()
+}
+
+fn managed_session(args: &ServeArgs) -> Result<Option<ManagedSession>> {
+    let Some(context) = managed_env_text(SIDECAR_CONTEXT_ENV)? else { return Ok(None) };
+    anyhow::ensure!(args.connect, "Managed sidecar MCP requires --connect");
+    anyhow::ensure!(args.hook_socket.is_none(), "Managed sidecar MCP does not use --hook-socket");
+    anyhow::ensure!(args.peer.is_none(), "Managed sidecar MCP does not use --peer");
+
+    let context = full_context_id(&context)
+        .ok_or_else(|| anyhow::anyhow!("{SIDECAR_CONTEXT_ENV} must be a full 32-hex context ID"))?;
+    let parent = managed_env_text("KAIJUTSU_PARENT")?.as_deref().and_then(full_context_id)
+        .ok_or_else(|| anyhow::anyhow!("Managed sidecar MCP requires a full 32-hex KAIJUTSU_PARENT"))?;
+    let agent = managed_env_text("KAIJUTSU_AGENT")?
+        .ok_or_else(|| anyhow::anyhow!("Managed sidecar MCP requires KAIJUTSU_AGENT"))?;
+    let session = managed_env_text("KAIJUTSU_SESSION")?
+        .ok_or_else(|| anyhow::anyhow!("Managed sidecar MCP requires KAIJUTSU_SESSION"))?;
+    let character = managed_env_text("KAIJUTSU_CHARACTER")?;
+
+    for (name, flag, pinned) in [
+        ("--agent", args.agent.as_deref(), Some(agent.as_str())),
+        ("--session", args.session.as_deref(), Some(session.as_str())),
+        ("--character", args.character.as_deref(), character.as_deref()),
+    ] {
+        anyhow::ensure!(flag.is_none() || flag == pinned, "{name} conflicts with the managed sidecar session");
+    }
+    if let Some(flag) = args.parent.as_deref() {
+        anyhow::ensure!(full_context_id(flag) == Some(parent), "--parent conflicts with the managed sidecar session");
+    }
+    Ok(Some(ManagedSession { context, parent, agent, session }))
+}
+
+fn unmanaged_peer_config(args: &ServeArgs) -> Result<PeerConfig> {
+    let origin_kernel_env = std::env::var("KAIJUTSU_ORIGIN_KERNEL").ok();
+    let origin_kernel = origin_kernel_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_session = args
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            std::env::var("KAIJUTSU_SESSION")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        });
+    let env_agent = std::env::var("KAIJUTSU_AGENT").ok();
+    let explicit_agent = resolve_explicit_agent(args.agent.as_deref(), env_agent.as_deref());
+    resolve_peer_config(args.peer.as_deref(), origin_kernel, raw_session, explicit_agent)
+}
+
 /// Default agent host name used when `--peer '<label>'` is passed.
 const PEER_AGENT_NAME: &str = "kaijutsu-peer";
 
 /// Resolved session, agent, and peer-label defaults for `run_serve`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PeerConfig {
     peer_label: Option<String>,
     session: Option<String>,

@@ -867,7 +867,11 @@ pub(super) async fn prepare_admitted_turn(
         tracing::error!("loadable tools read failed for context {context_id}: {e}");
         format!("Could not read this context's binding: {e}. The turn was stopped.")
     })?;
+    let project = crate::llm::system_prompt::project_fact(
+        &kernel_db.lock(), kernel_arc.execution(), context_id, Some(context_id), performer.principal_id,
+    ).map_err(|e| format!("Could not read this context's project: {e}. The turn was stopped."))?;
     let situational = crate::SituationalContext {
+        project,
         context_id: Some(context_id),
         context_label: ctx_label,
         context_state: ctx_state,

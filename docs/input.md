@@ -13,6 +13,16 @@ listings never override a newer start/outcome.
   (`fg` resumes).
 - **`Ctrl+O`:** Toggles fold on the reader's block (`kaijutsu_present::reader::target`).
 
+The transcript scrolls without leaving the draft. While inserting or replacing,
+`PageUp` scrolls in place without moving the draft cursor; `Up` does too on the
+draft's first logical line (a soft-wrapped row is not another line). If your
+terminal sends wheel or trackpad scrolls as arrows, inside a multiline draft
+they move the cursor first. `Down` on the last line and `PageDown` move back
+toward the live tail; `Esc` returns live and leaves insert, and `Ctrl+A [` enters
+copy mode at the same place. Normal-mode scrolling still uses copy mode, and
+terminal selection is unchanged. Returning to a scrolled context after a context
+switch keeps its reading position in copy mode.
+
 ## The prefix table
 
 `Ctrl+A` is the prefix chord (`crates/kaijutsu-tui/src/keys.rs`):

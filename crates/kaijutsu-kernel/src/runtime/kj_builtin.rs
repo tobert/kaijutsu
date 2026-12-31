@@ -647,6 +647,14 @@ impl Tool for KjBuiltin {
             return self.dispatch_synth(&argv[1..], &caller).await;
         }
 
+        // Keep CSV and intake errors out of argv and return them only through
+        // the ordinary dispatcher, after its caller and capability checks.
+        let preview_stdin = if crate::kj::price::PriceArgs::wants_preview_stdin(&argv) {
+            read_price_preview_stdin(ctx).await
+        } else {
+            Ok(None)
+        };
+
         // Distillation verbs make a blocking, in-line LLM completion
         // (`summarize` → `prompt_with_system`, which has no internal timeout of
         // its own). Without help, that model think-time races the script-level
@@ -684,11 +692,12 @@ impl Tool for KjBuiltin {
         // `argv` now holds any piped content, which the command text a person
         // allowed did not show, so such a call does not count as allowed.
         let person_allowed = self.approved.as_ref().is_some_and(|approved| approved.by_person && approved.confirms(&argv));
+        let dispatch = self.dispatcher.dispatch_allowed_with_price_stdin(&argv, &caller, person_allowed, preview_stdin);
         let result = if let Some(budget) = budget {
             let _patient = ctx.patient(budget);
-            self.dispatcher.dispatch_allowed(&argv, &caller, person_allowed).await
+            dispatch.await
         } else {
-            self.dispatcher.dispatch_allowed(&argv, &caller, person_allowed).await
+            dispatch.await
         };
 
         let exec = match result {
@@ -790,6 +799,27 @@ fn with_trailing_newline(mut message: String) -> String {
         message.push('\n');
     }
     message
+}
+
+async fn read_price_preview_stdin(ctx: &mut ExecContext) -> Result<Option<Vec<u8>>, String> {
+    use crate::kj::price::PRICE_PREVIEW_STDIN_MAX_KIB;
+    use tokio::io::AsyncReadExt;
+
+    let limit = PRICE_PREVIEW_STDIN_MAX_KIB * 1024;
+    let too_large = || format!("input exceeds {PRICE_PREVIEW_STDIN_MAX_KIB} KiB");
+    let buffered = ctx.take_stdin();
+    if buffered.as_ref().is_some_and(|bytes| bytes.len() > limit) {
+        return Err(too_large());
+    }
+    let Some(reader) = ctx.pipe_stdin.take() else { return Ok(buffered) };
+    let mut bytes = buffered.unwrap_or_default();
+    // One extra byte distinguishes a full valid input from a truncated prefix.
+    reader.take((limit + 1 - bytes.len()) as u64).read_to_end(&mut bytes).await
+        .map_err(|e| format!("could not read input: {e}"))?;
+    if bytes.len() > limit {
+        return Err(too_large());
+    }
+    Ok(Some(bytes))
 }
 
 /// Promote stdin to --content for these commands unless explicitly supplied.

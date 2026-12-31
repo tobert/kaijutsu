@@ -204,6 +204,35 @@ struct ReadArtifactReply {
   }
 }
 
+# Typed commit inputs. `run.program` is provenance, never a launch command here.
+struct CommitRequest {
+  run @0 :RunKaishRequest;
+  dirs @1 :List(Text);
+  messages @2 :List(Text);
+}
+
+struct CommitFingerprint {
+  version @0 :UInt16;            # 1 = supported; 0 = absent
+  digest @1 :Data;               # Exactly 32 bytes
+}
+
+# Complete evidence only. If inspection cannot produce it, return `rejected`.
+struct CommitEvidence {
+  fingerprint @0 :CommitFingerprint;
+  added @1 :Text;                # Added text, at most 2 MiB
+  message @2 :Text;
+  remotes @3 :Text;
+  authorEmail @4 :Text;
+  committerEmail @5 :Text;
+}
+
+struct InspectCommitReply {
+  union {
+    inspected @0 :CommitEvidence;
+    rejected @1 :Reject;
+  }
+}
+
 # Server bootstrap interface on `kaijutsu-kaishd`.
 # Latched to at most one `register` call per SSH channel.
 interface KaishdHost {
@@ -221,6 +250,9 @@ interface KaishdProvider {
   fileEdit @6 (req :FileEditRequest) -> (res :FileEditReply);
   fileWrite @7 (req :FileWriteRequest) -> (res :FileWriteReply);
   readArtifact @8 (req :ReadArtifactRequest) -> (res :ReadArtifactReply);
+  inspectCommit @9 (req :CommitRequest) -> (res :InspectCommitReply);
+  runGuardedCommit @10 (req :CommitRequest, expectedFingerprint :CommitFingerprint) -> (res :RunKaishReply);
+  # Next free ordinal: 11
 }
 
 # Server handle returned to the daemon on accepted registration.

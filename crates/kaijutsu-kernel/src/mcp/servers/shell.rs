@@ -151,7 +151,6 @@ pub(crate) fn validate_shell_params(params: &KernelCallParams) -> McpResult<Shel
 async fn run_bound_shell(
     server: &ShellServer,
     dispatcher: &Arc<crate::kj::KjDispatcher>,
-    binding: crate::execution::Binding,
     params: &KernelCallParams,
     parsed: ShellParams,
     ctx: &CallContext,
@@ -210,36 +209,72 @@ async fn run_bound_shell(
 
     // 2. Gate it, as a kernel shell's submission is gated. What the provider
     // is sent is read first, so a change while the judge read is seen.
-    let pinned = crate::runtime::remote_run::RemoteSubmission::capture(&dispatcher.kernel_db().lock(), context)
-        .map_err(McpError::Protocol)?
-        .ok_or_else(|| McpError::Protocol("the context's execution binding was removed".into()))?;
     let target = crate::execution::classify_bound_program(&parsed.command);
-    let remote_mode = if matches!(target, crate::execution::ProgramTarget::Workspace) {
-        match parsed.remote_request_mode(kernel.timeouts()) {
-            Ok(mode) => Some(mode),
+    let review = ctx.reviewed_commit.get().copied();
+    if (review.is_some() || ctx.reviewed_shell_binding.is_some())
+        && !matches!(target, crate::execution::ProgramTarget::Workspace)
+    {
+        return Ok(rejected("the reviewed workspace command changed; nothing ran"));
+    }
+    let remote = if matches!(target, crate::execution::ProgramTarget::Workspace) {
+        let mode = match parsed.remote_request_mode(kernel.timeouts()).and_then(|mode| mode.with_review(review)) {
+            Ok(mode) => mode,
             Err(reason) => return Ok(rejected(&reason)),
+        };
+        let db = dispatcher.kernel_db().lock();
+        crate::runtime::remote_run::authorize_project_shell(&db, kernel.execution(), context, ctx.inv.actor_id, server.read_only)
+            .map_err(McpError::Protocol)?;
+        let pinned = crate::runtime::remote_run::RemoteSubmission::capture(&db, context)
+            .map_err(McpError::Protocol)?
+            .ok_or_else(|| McpError::Protocol("the context's execution binding was removed".into()))?;
+        if ctx.reviewed_shell_binding.as_ref().is_some_and(|binding| binding != &pinned.binding) {
+            return Ok(rejected("the reviewed execution binding changed; nothing ran"));
         }
+        let Some(info) = kernel.execution().info_for_binding(&pinned.binding) else {
+            return Ok(rejected("execution environment unavailable or generation mismatch"));
+        };
+        if let Some(review) = review {
+            use crate::runtime::commit_guard;
+            use kaijutsu_types::kaishd::Profile;
+            if server.read_only || info.profile != Profile::Exec || info.boot_id != review.boot_id {
+                return Ok(rejected("the reviewed execution provider changed; nothing ran. Send the command again."));
+            }
+            let request = pinned.request("shell-review".into(), parsed.command.clone(), parsed.stdin.clone(), false, mode);
+            if let Err(reason) = commit_guard::check_inputs(context, ctx.inv.actor_id, &pinned, &request, review) {
+                return Ok(rejected(&reason));
+            }
+        }
+        Some((pinned, info, mode))
     } else {
         None
     };
-    if !server.read_only && ShellServer::bound_needs_gate(dispatcher, &binding, &target) {
+    let needs_gate = matches!(target, crate::execution::ProgramTarget::KernelKj(_))
+        || remote.as_ref().is_some_and(|(_, info, _)| info.profile == kaijutsu_types::kaishd::Profile::Exec);
+    if !server.read_only && needs_gate {
+        let remote_mode = remote.as_ref().map(|(_, _, mode)| *mode);
         let mut origin = server.model_shell_origin(&parsed, &ctx.inv);
         if let Err(answered) =
             server.gate_writable(dispatcher, params, &parsed, ctx, &cancel, context, &mut origin, remote_mode).await?
         {
             return Ok(answered);
         }
-        let now = crate::runtime::remote_run::RemoteSubmission::capture(&dispatcher.kernel_db().lock(), context)
-            .map_err(McpError::Protocol)?;
-        let still_matches = match (now.as_ref(), kaish_kernel::plan_program(&parsed.command)) {
-            (Some(now), Ok(planned)) => pinned.matches_for(now, &planned),
-            _ => now.as_ref() == Some(&pinned),
-        };
-        if !still_matches {
-            return Ok(rejected(
-                "the execution binding, directory or variables changed since this was judged, so nothing ran. \
-                 Send the command again to have it judged.",
-            ));
+        if let Some((pinned, _, mode)) = &remote {
+            let now = crate::runtime::remote_run::RemoteSubmission::capture(&dispatcher.kernel_db().lock(), context)
+                .map_err(McpError::Protocol)?;
+            let still_matches = if mode.review().is_some() {
+                now.as_ref() == Some(pinned)
+            } else {
+                match (now.as_ref(), kaish_kernel::plan_program(&parsed.command)) {
+                    (Some(now), Ok(planned)) => pinned.matches_for(now, &planned),
+                    _ => now.as_ref() == Some(pinned),
+                }
+            };
+            if !still_matches {
+                return Ok(rejected(
+                    "the execution binding, directory or variables changed since this was judged, so nothing ran. \
+                     Send the command again to have it judged.",
+                ));
+            }
         }
     }
 
@@ -268,9 +303,13 @@ async fn run_bound_shell(
                     }
                 }
             }
+            let mut inv = ctx.inv.clone();
+            if let Some(origin) = server.bound_wait_shell_origin(&parsed, &inv, &argvs) {
+                inv = inv.with_shell_origin(Some(origin));
+            }
             let caller = crate::kj::KjCaller {
                 cancel,
-                ..crate::kj::KjCaller::new(ctx.inv.clone())
+                ..crate::kj::KjCaller::new(inv)
             };
             let mut combined_out = String::new();
             let mut last_data = None;
@@ -314,15 +353,10 @@ async fn run_bound_shell(
             Ok(envelope_result(env))
         }
         crate::execution::ProgramTarget::Workspace => {
-            let Some(info) = kernel.execution().info_for_binding(&binding) else {
-                return Ok(rejected(
-                    "execution environment unavailable or generation mismatch",
-                ));
-            };
-            let mode = remote_mode.expect("the workspace branch validated its remote request mode");
-            let effective_read_only =
-                server.read_only || info.profile == kaijutsu_types::kaishd::Profile::ReadOnly;
-
+            let (pinned, info, mode) = remote.expect("the workspace branch validated its remote request");
+            let binding = pinned.binding.clone();
+            let actor = ctx.inv.actor_id;
+            let read_only = server.read_only;
             if matches!(mode, crate::runtime::remote_run::RemoteRequestMode::Background {}) {
                 let wake = crate::runtime::completion_notice::wake_on_completion_from_arguments(
                     &params.arguments,
@@ -366,14 +400,15 @@ async fn run_bound_shell(
                 let bg_kernel = Arc::clone(kernel);
                 let bg_binding = binding.clone();
                 let bg_receipt = receipt.clone();
-                tokio::spawn(async move {
+                let (ready, started) = tokio::sync::oneshot::channel();
+                let job = tokio::spawn(async move {
                     let result = tokio::select! {
                         biased;
                         _ = task_cancel.cancelled() => {
                             let _ = bg_kernel.execution().cancel(&bg_binding, &bg_receipt.operation_id).await;
                             Err(crate::execution::RunError::StreamClosed("canceled by caller".into()))
                         }
-                        res = bg_kernel.execution().run_kaish(&bg_binding, req) => res,
+                        res = pinned.dispatch(&bg_kernel, context, actor, read_only, req, mode, None, Some(ready)) => res,
                     };
 
                     let mut env = crate::runtime::remote_run::reply_to_envelope(result);
@@ -427,6 +462,16 @@ async fn run_bound_shell(
                     }
                 });
 
+                // A refusal between receipt creation and enqueue settles the
+                // same operation. Never report that it started.
+                if started.await.is_err() {
+                    let _ = job.await;
+                    let state = kernel.shell_operations().get(&receipt.operation_id, context).map_err(McpError::Protocol)?;
+                    let env = state.and_then(|s| s.envelope).ok_or_else(|| McpError::Protocol(format!(
+                        "could not confirm shell operation {}; check its receipt before retrying", receipt.operation_id,
+                    )))?;
+                    return Ok(envelope_result(env));
+                }
                 let mut running_env = ShellEnvelope::new(ShellStatus::Running);
                 running_env.operation_id = Some(receipt.operation_id);
                 running_env.block_id = Some(receipt.output_block_id.to_key());
@@ -445,17 +490,20 @@ async fn run_bound_shell(
             let reply = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    let _ = kernel.execution().cancel(&binding, &op_id).await;
+                    // Dropping a guarded dispatch cancels only on its reviewed boot.
+                    if mode.review().is_none() {
+                        let _ = kernel.execution().cancel(&binding, &op_id).await;
+                    }
                     Err(crate::execution::RunError::StreamClosed("canceled by caller".into()))
                 }
-                res = kernel.execution().run_kaish(&binding, req) => res,
+                res = pinned.dispatch(kernel, context, actor, read_only, req, mode, None, None) => res,
             };
             let new_cwd = match &reply {
                 Ok(kaijutsu_types::kaishd::RunKaishReply::Completed(outcome)) => Some(outcome.cwd.clone()),
                 _ => None,
             };
             let mut env = crate::runtime::remote_run::reply_to_envelope(reply);
-            if !effective_read_only && let Some(new_cwd) = new_cwd.as_deref() {
+            if mode.persists_cwd(server.read_only) && let Some(new_cwd) = new_cwd.as_deref() {
                 env.cwd = crate::runtime::remote_run::update_cwd_if_current(
                     &dispatcher.kernel_db().lock(),
                     context,
@@ -582,26 +630,6 @@ pub struct ShellServer {
 }
 
 impl ShellServer {
-    /// Whether a bound context's writable shell call goes to the gate. A
-    /// program on a read-only provider changes nothing there, and `PreCall`
-    /// has refused what a rule asks about; an offline provider and a program
-    /// that will be refused need no judgment.
-    fn bound_needs_gate(
-        dispatcher: &Arc<crate::kj::KjDispatcher>,
-        binding: &crate::execution::Binding,
-        target: &crate::execution::ProgramTarget,
-    ) -> bool {
-        match target {
-            crate::execution::ProgramTarget::Refused(_) => false,
-            crate::execution::ProgramTarget::KernelKj(_) => true,
-            crate::execution::ProgramTarget::Workspace => dispatcher
-                .kernel()
-                .execution()
-                .info_for_binding(binding)
-                .is_some_and(|info| info.profile == kaijutsu_types::kaishd::Profile::Exec),
-        }
-    }
-
     /// The gate a writable model shell call passes, for a kernel shell and for
     /// a bound one. `Err` is the reply to send instead of running.
     #[allow(clippy::too_many_arguments)]
@@ -630,6 +658,9 @@ impl ShellServer {
                     return Ok(Err(envelope_result(env)));
                 }
             };
+            if remote_mode.and_then(|mode| mode.review()).is_some() {
+                spec.exec_source = Some(parsed.command.clone());
+            }
             spec.publishes_pair = ctx.publishes_pair || parsed.run_in_background;
             spec.tool_call = ctx.inv.tool_call;
             let caller = crate::kj::KjCaller {
@@ -788,6 +819,24 @@ impl ShellServer {
         inv.bound_shell_origin()
     }
 
+    // The bound dispatcher also accepts sequences of literal `kj` calls.
+    // Only one valid wait can use the foreground handoff; do not carry the
+    // gate's actor-delivery plan into this direct dispatch.
+    fn bound_wait_shell_origin(
+        &self,
+        params: &ShellParams,
+        inv: &crate::invocation::Invocation,
+        argvs: &[Vec<String>],
+    ) -> Option<crate::invocation::ShellOrigin> {
+        let [argv] = argvs else { return None };
+        // Match the argv after the bound read path lifts `--json`.
+        if argv.iter().find(|word| word.as_str() != "--json")? != "wait" { return None; }
+        let mut argv = argv.clone();
+        crate::kj::parse::strip_flag(&mut argv, &["--json"]);
+        crate::kj::parse_args::<crate::kj::wait::WaitArgs>("wait", &argv[1..]).ok()?;
+        self.model_shell_origin(params, inv)
+    }
+
 }
 
 #[async_trait]
@@ -847,13 +896,16 @@ impl McpServerLike for ShellServer {
                 reason: "kj dispatcher not wired (Broker::set_kj_dispatcher)".to_string(),
             })?;
 
-        let execution_binding = dispatcher
-            .kernel_db()
-            .lock()
-            .execution_binding(context)
-            .map_err(|e| McpError::Protocol(e.to_string()))?;
-        if let Some(binding) = execution_binding {
-            return run_bound_shell(self, &dispatcher, binding, &params, parsed, ctx, cancel).await;
+        let bound = {
+            let db = dispatcher.kernel_db().lock();
+            let unread = |e: crate::kernel_db::KernelDbError| McpError::Protocol(e.to_string());
+            db.has_project(context).map_err(unread)? || db.execution_binding(context).map_err(unread)?.is_some()
+        };
+        if bound {
+            return run_bound_shell(self, &dispatcher, &params, parsed, ctx, cancel).await;
+        }
+        if ctx.reviewed_commit.get().is_some() || ctx.reviewed_shell_binding.is_some() {
+            return Ok(rejected("the reviewed execution binding was removed; nothing ran"));
         }
 
         // Refuse a yield that could not end this turn before the gate, so it
@@ -1297,6 +1349,165 @@ mod tests {
         assert!(out.contains("hello-shell"), "stdout missing, got: {out:?}");
     }
 
+    const PRICE_PREVIEW_CSV: &str = concat!(
+        "provider,model,meter,unit,per,rate,from,source\n",
+        "local,small,input,usd,1000000,2.5,,rate card\n",
+        "local,small,output,usd,1000000,4,,rate card\n",
+        "local,,tool:lookup,usd,1,0.02,,\"rate card, page 2\"\n",
+    );
+    const PRICE_PREVIEW_COMMAND: &str = "kj price import '-' --dry-run";
+
+    async fn price_preview_rig() -> (Arc<Broker>, Arc<crate::kj::KjDispatcher>) {
+        let (broker, d) = wired().await;
+        // Shell dispatch and `kj` must see the same binding. The bare broker
+        // only caches set_binding, leaving the context fixture's DB grants.
+        broker.set_db(d.kernel_db().clone()).await;
+        crate::test_backends::backend(&d.kernel_db().lock(), "local", "openai", Some("https://api.example/v1"), None, None, true);
+        (broker, d)
+    }
+
+    async fn price_preview_performer(
+        broker: &Arc<Broker>, d: &crate::kj::KjDispatcher, facade: &str, cap: Option<Capability>,
+    ) -> CallContext {
+        let principal = PrincipalId::new();
+        let ctx = crate::kj::test_helpers::register_rooted_context(d, Some(facade), principal);
+        d.block_store().load_one_from_db(ctx).unwrap();
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade(facade.into()));
+        if let Some(cap) = &cap {
+            binding.grant(cap.clone());
+        }
+        broker.set_binding(ctx, binding).await.unwrap();
+        {
+            let db = d.kernel_db().lock();
+            assert_eq!(db.get_context(ctx).unwrap().unwrap().performer, Some(principal));
+            assert!(!db.get_character(principal).unwrap().unwrap().is_live_root());
+            let effective = db.get_context_binding(ctx).unwrap().unwrap();
+            for checked in [Capability::House, Capability::Catalog, Capability::ConfigWrite] {
+                assert_eq!(effective.allows(&checked), cap.as_ref() == Some(&checked), "{checked:?}");
+            }
+        }
+        CallContext::new(principal, ctx, SessionId::new(), d.kernel_id())
+    }
+
+    fn price_preview_params(mut params: KernelCallParams, csv: &str) -> KernelCallParams {
+        params.arguments["stdin"] = csv.into();
+        params
+    }
+
+    #[tokio::test]
+    async fn price_import_stdin_previews_without_writing() {
+        use crate::kernel_db::{NewModelPrice, NewToolPrice};
+        use crate::vfs::VfsOps;
+        let (broker, d) = price_preview_rig().await;
+        let history = {
+            let db = d.kernel_db().lock();
+            db.insert_prices(&[NewModelPrice {
+                provider: "local".into(), model: "small".into(), effective_from: 1,
+                input: 3_000_000, output: 4_000_000, cache_read: Some(300_000),
+                cache_write_5m: None, cache_write_1h: None, source: "previous rates".into(), set_by: None,
+            }], &[NewToolPrice {
+                provider: "local".into(), tool: "lookup".into(), effective_from: 1,
+                per_call: 10_000, source: "previous rates".into(), set_by: None,
+            }]).unwrap();
+            (db.list_model_prices(None).unwrap(), db.list_tool_prices(None).unwrap())
+        };
+        d.kernel().mount("/work", crate::vfs::MemoryBackend::new()).await;
+        d.kernel().vfs().write_all(std::path::Path::new("/work/prices.csv"), PRICE_PREVIEW_CSV.as_bytes()).await.unwrap();
+
+        let catalog = price_preview_performer(&broker, &d, "shell", Some(Capability::Catalog)).await;
+        let house = price_preview_performer(&broker, &d, "shell_readonly", Some(Capability::House)).await;
+        let file = broker.call_tool(call_write("kj price import '/work/prices.csv' --dry-run"),
+            &catalog, CancellationToken::new()).await.unwrap();
+        assert!(!file.is_error, "file preview control: {file:?}");
+        let expected = body_of(&file);
+        let stdout = expected["stdout"].as_str().unwrap();
+        assert!(stdout.contains("input $3.00 -> $2.50  cache_read $0.30 -> unknown"), "{stdout}");
+        assert!(stdout.contains("local tool lookup  $0.01 -> $0.02 per call"), "{stdout}");
+        assert!(stdout.contains("2 would change (dry run, nothing written), 0 unchanged"), "{stdout}");
+        assert_eq!(expected["data"], serde_json::json!(["local/small", "local tool lookup"]));
+
+        for (params, cc) in [(call_write(PRICE_PREVIEW_COMMAND), &catalog), (call(PRICE_PREVIEW_COMMAND), &house)] {
+            let result = broker.call_tool(price_preview_params(params, PRICE_PREVIEW_CSV), cc,
+                CancellationToken::new()).await.unwrap();
+            assert!(!result.is_error, "stdin preview should produce the file preview: {result:?}");
+            let body = body_of(&result);
+            assert_eq!(body["exit_code"], 0);
+            assert_eq!(body["stdout"], expected["stdout"]);
+            assert_eq!(body["data"], expected["data"]);
+        }
+        let piped = broker.call_tool(call("cat '/work/prices.csv' | kj price import '-' --dry-run"),
+            &house, CancellationToken::new()).await.unwrap();
+        assert!(!piped.is_error, "piped preview should produce the file preview: {piped:?}");
+        assert_eq!(body_of(&piped)["stdout"], expected["stdout"]);
+
+        let db = d.kernel_db().lock();
+        assert_eq!(history, (db.list_model_prices(None).unwrap(), db.list_tool_prices(None).unwrap()));
+        assert!(approval_ledger::ask::list_pending(db.conn_for_ledger()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn price_import_stdin_refuses_invalid_sources() {
+        let (broker, d) = price_preview_rig().await;
+        let cc = price_preview_performer(&broker, &d, "shell", Some(Capability::Catalog)).await;
+        let malformed = PRICE_PREVIEW_CSV.replace("input,usd", "input,eur");
+        let past = PRICE_PREVIEW_CSV.replace("1,0.02,,", "1,0.02,1000,");
+        let limit = format!("{PRICE_PREVIEW_CSV}{}", "\n".repeat(64 * 1024 - PRICE_PREVIEW_CSV.len()));
+        let oversize = format!("{limit}\n");
+        let result = broker.call_tool(price_preview_params(call_write(PRICE_PREVIEW_COMMAND), &limit),
+            &cc, CancellationToken::new()).await.unwrap();
+        assert!(!result.is_error && streams_of(&result).contains("2 would change"), "{result:?}");
+        for (command, input, expected) in [
+            (PRICE_PREVIEW_COMMAND, None, "stdin"),
+            (PRICE_PREVIEW_COMMAND, Some(""), "stdin"),
+            (PRICE_PREVIEW_COMMAND, Some(malformed.as_str()), "unit 'eur'"),
+            (PRICE_PREVIEW_COMMAND, Some(past.as_str()), "--backdate"),
+            (PRICE_PREVIEW_COMMAND, Some(oversize.as_str()), "64 KiB"),
+            ("kj price import '/work/missing.csv' --dry-run", Some(PRICE_PREVIEW_CSV), "/work/missing.csv"),
+        ] {
+            let mut params = call_write(command);
+            if let Some(csv) = input {
+                params = price_preview_params(params, csv);
+            }
+            let result = broker.call_tool(params, &cc, CancellationToken::new()).await.unwrap();
+            assert!(result.is_error && streams_of(&result).contains(expected), "{command}: {result:?}");
+        }
+        let result = broker.call_tool(price_preview_params(call_write("kj price import '-' --dry-run --backdate"), &past),
+            &cc, CancellationToken::new()).await.unwrap();
+        assert!(!result.is_error && streams_of(&result).contains("(from 1000)"), "{result:?}");
+
+        // Let the writable invocation reach the handler, where even a catalog
+        // caller must name a file to make a live import.
+        allow_uncovered(&d).await;
+        let result = broker.call_tool(price_preview_params(call_write("kj price import '-'"), PRICE_PREVIEW_CSV),
+            &cc, CancellationToken::new()).await.unwrap();
+        assert!(result.is_error && streams_of(&result).contains("--dry-run"), "{result:?}");
+        let db = d.kernel_db().lock();
+        assert!(db.list_model_prices(None).unwrap().is_empty());
+        assert!(db.list_tool_prices(None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn price_import_stdin_requires_price_grant() {
+        let (broker, d) = price_preview_rig().await;
+        let cc = price_preview_performer(&broker, &d, "shell_readonly", None).await;
+        for params in [call("kj price list"), price_preview_params(call(PRICE_PREVIEW_COMMAND), PRICE_PREVIEW_CSV)] {
+            let result = broker.call_tool(params, &cc, CancellationToken::new()).await.unwrap();
+            assert!(result.is_error && streams_of(&result).contains("not part of this context's work"), "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn price_import_stdin_is_documented_in_leaf_help() {
+        let (broker, d) = price_preview_rig().await;
+        let cc = price_preview_performer(&broker, &d, "shell_readonly", Some(Capability::House)).await;
+        let result = broker.call_tool(call("kj price import --help"), &cc, CancellationToken::new()).await.unwrap();
+        assert!(!result.is_error, "{result:?}");
+        let help = streams_of(&result);
+        assert!(help.contains("`-`") && help.contains("64 KiB") && help.contains("stdin")
+            && help.contains("requires --dry-run"), "{help}");
+    }
+
     #[tokio::test]
     async fn board_ping_cannot_use_a_board_allow_to_bypass_a_ping_deny() {
         use crate::kj::test_helpers::register_rooted_context;
@@ -1525,6 +1736,49 @@ mod tests {
         let delivered = vars_only.with_shell_origin(writable.model_shell_origin(&foreground, &inv));
         assert_eq!(delivered.request_origin(), Some((context, turn, 7)));
         assert_eq!(delivered.request_origin_tool_call(), Some(call));
+    }
+
+    #[test]
+    fn only_one_valid_bound_wait_gets_the_foreground_shell_handoff() {
+        use crate::execution::{ProgramTarget, classify_bound_program};
+        use crate::invocation::Invocation;
+        use kaijutsu_types::{BlockId, TurnId};
+
+        let context = ContextId::new();
+        let turn = TurnId::new();
+        let actor = PrincipalId::new();
+        let mut inv = Invocation::new(PrincipalId::new(), Some(context), SessionId::new())
+            .with_actor(actor, Some(PrincipalId::new()));
+        inv.tool_call = Some(BlockId::new(context, actor, 1));
+        inv.bind_turn(turn, Some(7));
+        assert_eq!(inv.request_origin(), Some((context, turn, 7)));
+        assert_eq!(inv.foreground_shell_turn(), None);
+
+        let writable = ShellServer::new(Weak::new());
+        let read_only = ShellServer::new_read_only(Weak::new());
+        for (source, eligible) in [
+            ("kj wait", true),
+            ("kj --json wait --operation 'fixture' --brief --timeout 8", true),
+            ("kj wait --operation 'fixture' --brief --timeout 8 --json", true),
+            ("kj wait --help", false),
+            ("kj wait --brief", false),
+            ("kj context current; kj wait --timeout 8", false),
+            ("kj drift push 'worker' --assign 'review'", false),
+            ("kj context info 'wait'", false),
+        ] {
+            let params = ShellParams::decode(&call_write(source).arguments).unwrap();
+            let ProgramTarget::KernelKj(argvs) = classify_bound_program(source) else {
+                panic!("expected a kernel program: {source}");
+            };
+            let origin = writable.bound_wait_shell_origin(&params, &inv, &argvs);
+            assert!(origin.as_ref().is_none_or(|origin| origin.delivery.is_none()));
+            let dispatched = inv.clone().with_shell_origin(origin);
+            assert_eq!(dispatched.foreground_shell_turn(), eligible.then_some((context, turn)), "{source}");
+            assert_eq!(dispatched.request_origin(), inv.request_origin());
+            assert_eq!(dispatched.request_origin_tool_call(), inv.request_origin_tool_call());
+            assert_eq!(dispatched.issuing_epoch(), inv.issuing_epoch());
+            assert!(read_only.bound_wait_shell_origin(&params, &inv, &argvs).is_none(), "{source}");
+        }
     }
 
     /// A model's shell command sees the turn it runs in as `KJ_TURN`, and

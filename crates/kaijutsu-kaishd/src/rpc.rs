@@ -6,6 +6,9 @@ use std::sync::Arc;
 use capnp::capability::Promise;
 use capnp::message::ReaderOptions;
 use kaijutsu_types::kaishd::{
+    CommitEvidence, CommitFingerprint, CommitRequest, InspectCommitReply,
+    MAX_COMMIT_CWD_BYTES, MAX_COMMIT_DIR_BYTES, MAX_COMMIT_DIRS, MAX_COMMIT_ENV_BYTES,
+    MAX_COMMIT_ENV_VARS, MAX_COMMIT_MESSAGE_BYTES, MAX_COMMIT_MESSAGES, MAX_COMMIT_PROGRAM_BYTES,
     EnvVar, FileEditMode, FileEditReply, FileEditRequest, FileReadReply, FileReadRequest,
     FileWriteReply, FileWriteRequest, Hello, MAX_QUERY_STATUS_BATCH, OpStatus, OpStatusState,
     Profile, READER_NESTING_LIMIT, READER_TRAVERSAL_LIMIT_WORDS, ReadArtifactReply,
@@ -46,24 +49,66 @@ impl kaishd_provider::Server for KaishdProviderImpl {
             Ok(r) => r,
             Err(e) => return Promise::err(e),
         };
-        let ops = Arc::clone(&self.ops);
-        match ops.start(req) {
-            StartOutcome::Immediate(reply) => {
-                write_run_reply(results.get().init_res(), &reply);
-                Promise::ok(())
+        let started = self.ops.start(req);
+        Promise::from_future(async move {
+            let reply = wait_run_reply(started).await.unwrap_or_else(|| RunKaishReply::Rejected(Reject {
+                reason: RejectReason::PolicyDenied,
+                message: "worker dropped before recording outcome".into(),
+            }));
+            write_run_reply(results.get().init_res(), &reply);
+            Ok(())
+        })
+    }
+
+    fn inspect_commit(
+        self: Rc<Self>,
+        params: kaishd_provider::InspectCommitParams,
+        mut results: kaishd_provider::InspectCommitResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = params.get().and_then(|p| p.get_req()).and_then(read_commit_req);
+        Promise::from_future(async move {
+            let reply = match req {
+                Ok(req) => self.ops.inspect_commit(&req).await,
+                Err(_) => InspectCommitReply::Rejected(guarded_reject(RejectReason::InvalidProgram, true)),
+            };
+            let builder = results.get().init_res();
+            match reply {
+                InspectCommitReply::Inspected(evidence) if evidence.validate().is_ok() => {
+                    write_commit_evidence(builder.init_inspected(), &evidence);
+                }
+                InspectCommitReply::Inspected(_) => {
+                    write_reject(builder.init_rejected(), &guarded_reject(RejectReason::PolicyDenied, true));
+                }
+                InspectCommitReply::Rejected(reject) => {
+                    write_reject(builder.init_rejected(), &guarded_reject(reject.reason, true));
+                }
             }
-            StartOutcome::Running(mut rx) => Promise::from_future(async move {
-                let reply = match wait_watch(&mut rx).await {
-                    Some(r) => r,
-                    None => RunKaishReply::Rejected(Reject {
-                        reason: RejectReason::PolicyDenied,
-                        message: "worker dropped before recording outcome".into(),
-                    }),
-                };
-                write_run_reply(results.get().init_res(), &reply);
-                Ok(())
-            }),
-        }
+            Ok(())
+        })
+    }
+
+    fn run_guarded_commit(
+        self: Rc<Self>,
+        params: kaishd_provider::RunGuardedCommitParams,
+        mut results: kaishd_provider::RunGuardedCommitResults,
+    ) -> Promise<(), capnp::Error> {
+        let request = params.get().and_then(|p| {
+            let fingerprint = read_commit_fingerprint(p.get_expected_fingerprint()?)?;
+            Ok((read_commit_req(p.get_req()?)?, fingerprint))
+        });
+        let started = match request {
+            Ok((request, fingerprint)) => self.ops.start_guarded_commit(request, fingerprint),
+            Err(_) => StartOutcome::Immediate(RunKaishReply::Rejected(guarded_reject(RejectReason::InvalidProgram, false))),
+        };
+        Promise::from_future(async move {
+            let mut reply = wait_run_reply(started).await
+                .ok_or_else(|| capnp::Error::failed("guarded commit outcome unknown".into()))?;
+            if let RunKaishReply::Rejected(reject) = &mut reply {
+                *reject = guarded_reject(reject.reason, false);
+            }
+            write_run_reply(results.get().init_res(), &reply);
+            Ok(())
+        })
     }
 
     fn query_status(
@@ -259,6 +304,79 @@ fn read_run_req(
         read_only: reader.get_read_only(),
         background: reader.get_background(),
     })
+}
+
+async fn wait_run_reply(outcome: StartOutcome) -> Option<RunKaishReply> {
+    match outcome {
+        StartOutcome::Immediate(reply) => Some(reply),
+        StartOutcome::Running(mut rx) => wait_watch(&mut rx).await,
+    }
+}
+
+fn guarded_reject(reason: RejectReason, inspection: bool) -> Reject {
+    Reject { reason, message: reason.guarded_commit_message(inspection).into() }
+}
+
+fn invalid_commit_request() -> capnp::Error {
+    capnp::Error::failed("invalid or oversized guarded commit request".into())
+}
+
+fn read_commit_req(reader: kaishd_capnp::commit_request::Reader<'_>) -> capnp::Result<CommitRequest> {
+    let run = reader.get_run()?;
+    let env = run.get_env()?;
+    if !matches!(run.get_stdin().which()?, kaishd_capnp::run_kaish_request::stdin::None(()))
+        || run.get_read_only() || run.get_background()
+        || run.get_op_id()?.len() > 128 || run.get_workspace()?.len() > 128 || run.get_generation()?.len() > 128
+        || run.get_cwd()?.len() > MAX_COMMIT_CWD_BYTES || run.get_program()?.len() > MAX_COMMIT_PROGRAM_BYTES
+        || env.len() as usize > MAX_COMMIT_ENV_VARS
+    {
+        return Err(invalid_commit_request());
+    }
+    let mut remaining = MAX_COMMIT_ENV_BYTES;
+    for entry in env.iter() {
+        remaining = remaining.checked_sub(entry.get_name()?.len() + entry.get_value()?.len())
+            .ok_or_else(invalid_commit_request)?;
+    }
+    let req = CommitRequest {
+        run: read_run_req(run)?,
+        dirs: read_commit_parts(reader.get_dirs()?, MAX_COMMIT_DIRS, MAX_COMMIT_DIR_BYTES)?,
+        messages: read_commit_parts(reader.get_messages()?, MAX_COMMIT_MESSAGES, MAX_COMMIT_MESSAGE_BYTES)?,
+    };
+    req.validate().map_err(|_| invalid_commit_request())?;
+    Ok(req)
+}
+
+fn read_commit_parts(list: capnp::text_list::Reader<'_>, max_parts: usize, mut remaining: usize) -> capnp::Result<Vec<String>> {
+    if list.len() as usize > max_parts {
+        return Err(invalid_commit_request());
+    }
+    let mut parts = Vec::with_capacity(list.len() as usize);
+    for part in list.iter() {
+        let part = part?;
+        remaining = remaining.checked_sub(part.len()).ok_or_else(invalid_commit_request)?;
+        parts.push(part.to_str()?.into());
+    }
+    Ok(parts)
+}
+
+fn read_commit_fingerprint(reader: kaishd_capnp::commit_fingerprint::Reader<'_>) -> capnp::Result<CommitFingerprint> {
+    let fingerprint = CommitFingerprint {
+        version: reader.get_version(),
+        digest: reader.get_digest()?.try_into().map_err(|_| invalid_commit_request())?,
+    };
+    fingerprint.validate().map_err(|_| invalid_commit_request())?;
+    Ok(fingerprint)
+}
+
+fn write_commit_evidence(mut builder: kaishd_capnp::commit_evidence::Builder<'_>, evidence: &CommitEvidence) {
+    builder.set_added(&evidence.added);
+    builder.set_message(&evidence.message);
+    builder.set_remotes(&evidence.remotes);
+    builder.set_author_email(&evidence.author_email);
+    builder.set_committer_email(&evidence.committer_email);
+    let mut fingerprint = builder.init_fingerprint();
+    fingerprint.set_version(evidence.fingerprint.version);
+    fingerprint.set_digest(&evidence.fingerprint.digest);
 }
 
 fn read_file_read_req(

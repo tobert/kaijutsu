@@ -75,6 +75,15 @@ fn rotation_caller(context: ContextId, actor: PrincipalId) -> crate::kj::KjCalle
 async fn rotate_carries_the_seat_to_its_successor_body() {
     let f = rotation_fixture().await;
     let before = f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap();
+    {
+        let mut db = f.d.kernel_db().lock();
+        db.conn_for_test_mut()
+            .execute(
+                "INSERT INTO context_env (context_id, key, value) VALUES (?1, 'KJ_TURN', 'stale-turn')",
+                rusqlite::params![f.seat.as_bytes().as_slice()],
+            )
+            .unwrap();
+    }
     // The character's slots move to another model after the seat was bound:
     // the running seat keeps its slots, the successor copies the new ones.
     f.d.kernel_db().lock().seed_test_slots(f.banto, "mock", "mock-banto-next", &["model"]).unwrap();
@@ -101,6 +110,11 @@ async fn rotate_carries_the_seat_to_its_successor_body() {
     let env: std::collections::HashMap<_, _> = db.get_context_env(successor).unwrap().into_iter().map(|e| (e.key, e.value)).collect();
     assert_eq!(env.get("SEAT_VAR").map(String::as_str), Some("kept"));
     assert_eq!(env.get("ROTATED_FROM"), Some(&f.seat.to_hex()), "names the predecessor it replaced, by id");
+    assert!(
+        db.get_context_env(f.seat).unwrap().iter().any(|v| v.key == "KJ_TURN" && v.value == "stale-turn"),
+        "legacy KJ_TURN stays stored on the predecessor"
+    );
+    assert!(!env.contains_key("KJ_TURN"), "legacy KJ_TURN must not copy to the successor: {env:?}");
     assert_eq!(db.get_context_shell(successor).unwrap().and_then(|shell| shell.cwd).as_deref(), Some("/tmp/seat"));
     let model_of = |ctx| match crate::model_resolution::context_model(&db, ctx).unwrap() {
         crate::model_resolution::ContextModelLookup::Model(m) => m.model,
@@ -2646,6 +2660,89 @@ async fn fork_and_rotate_inherit_context_execution_body() {
 #[test]
 fn fork_and_rotate_inherit_context_execution() {
     crate::on_rc_thread(fork_and_rotate_inherit_context_execution_body);
+}
+
+fn admit_rotation_project(f: &RotationFixture) {
+    let mut db = f.d.kernel_db().lock();
+    db.set_context_supervisor(f.seat, Some(f.root)).unwrap();
+    assert_eq!(db.lineage_root(f.seat).unwrap(), f.ann);
+    let project = kaijutsu_types::WorkspaceId::new();
+    let grant = uuid::Uuid::new_v4();
+    db.insert_workspace(&crate::kernel_db::WorkspaceRow {
+        workspace_id: project, label: "project-rotation".into(), description: None,
+        created_at: 1, created_by: f.ann, archived_at: None,
+    }).unwrap();
+    let binding = crate::execution::Binding {
+        provider: "fixture-key".into(), fingerprint: "fixture-key".into(),
+        workspace: "src".into(), generation: "g1".into(),
+    };
+    db.insert_execution_binding(f.seat, &binding).unwrap();
+    db.set_execution_rel_cwd(f.seat, "checkout/subdir").unwrap();
+    let sql = db.conn_for_test_mut();
+    sql.execute("INSERT INTO workspace_projects
+        (workspace_id, revision, fingerprint, export, generation, accepted_root, accepted_profile, start_rel_cwd)
+        VALUES (?1, 1, 'fixture-key', 'src', 'g1', '/work/export', 'read_only', 'checkout')",
+        [project.as_bytes().as_slice()]).unwrap();
+    sql.execute("INSERT INTO workspace_project_use (workspace_id, lineage_root, performer, operations, grant_id)
+        VALUES (?1, ?2, ?3, 1, ?4)", rusqlite::params![project.as_bytes().as_slice(), f.ann.as_bytes().as_slice(),
+        f.banto.as_bytes().as_slice(), grant.as_bytes().as_slice()]).unwrap();
+    sql.execute("INSERT INTO context_project
+        (context_id, workspace_id, admitted_revision, admitted_grant_id, admitted_lineage_root, admitted_by, defaults_json)
+        VALUES (?1, ?2, 1, ?3, ?4, ?4, '{\"MODE\":\"original\"}')", rusqlite::params![f.seat.as_bytes().as_slice(),
+        project.as_bytes().as_slice(), grant.as_bytes().as_slice(), f.ann.as_bytes().as_slice()]).unwrap();
+    let access = db.project_access(f.seat).unwrap().expect("fixture admission must resolve");
+    assert_eq!((access.workspace_id, access.grant_id, access.operations), (project, grant, 1));
+}
+
+#[test]
+fn rotation_inherits_the_live_project_admission_and_current_cwd() {
+    crate::on_rc_thread(rotation_inherits_the_live_project_admission_and_current_cwd_body);
+}
+
+async fn rotation_inherits_the_live_project_admission_and_current_cwd_body() {
+    let f = rotation_fixture().await;
+    admit_rotation_project(&f);
+    let before = f.d.kernel_db().lock().project_access(f.seat).unwrap().unwrap();
+    let binding = before.pinned_export.as_ref().unwrap().binding();
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let successor = successor_of(&rotated);
+    let db = f.d.kernel_db().lock();
+    assert!(db.get_context(f.seat).unwrap().unwrap().is_archived());
+    assert_eq!(db.project_access(successor).unwrap(), Some(before), "successor must have a live project admission");
+    assert_eq!(db.execution_binding(successor).unwrap(), Some(binding));
+    assert_eq!(db.execution_rel_cwd(successor).unwrap().as_deref(), Some("checkout/subdir"));
+    assert_eq!(db.project_defaults(successor).unwrap().get("MODE").map(String::as_str), Some("original"));
+}
+
+#[test]
+fn rotation_revoked_after_preparation_leaves_the_predecessor_live() {
+    crate::on_rc_thread(rotation_revoked_after_preparation_leaves_the_predecessor_live_body);
+}
+
+async fn rotation_revoked_after_preparation_leaves_the_predecessor_live_body() {
+    let f = rotation_fixture().await;
+    admit_rotation_project(&f);
+    let lease = f.d.kernel().turns().begin(f.seat);
+    f.d.kernel().turns().open_ingress(f.seat, lease.id(), lease.interrupt());
+    let deferred = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(deferred.is_ok() && deferred.message().contains("under way"), "{}", deferred.message());
+    let successor = the_one_successor(&f);
+    let (rotation, _settling) = lease.take_rotation().expect("the turn owns the prepared rotation");
+    {
+        let mut db = f.d.kernel_db().lock();
+        assert!(!db.get_context(f.seat).unwrap().unwrap().is_archived());
+        assert_eq!(db.conn_for_test_mut().execute("DELETE FROM workspace_project_use WHERE performer = ?1",
+            [f.banto.as_bytes().as_slice()]).unwrap(), 1);
+        assert!(db.project_access(f.seat).is_err(), "the predecessor's admission was revoked");
+    }
+
+    let result = f.d.settle_rotation(rotation).await;
+    assert!(result.is_err(), "a revoked project admission must prevent deferred commit: {result:?}");
+    let db = f.d.kernel_db().lock();
+    assert!(!db.get_context(f.seat).unwrap().unwrap().is_archived());
+    assert_eq!(db.resolve_context("banto").unwrap(), f.seat);
+    assert!(db.get_context(successor).unwrap().unwrap().is_archived(), "the prepared successor must be abandoned");
 }
 
 /// If copying `context_execution` fails during `kj context rotate`, the

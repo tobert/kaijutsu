@@ -418,6 +418,19 @@ impl Drop for SidecarProc {
     }
 }
 
+fn expect_sidecar_exit(proc: &mut SidecarProc, scenario: &str) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = proc.child.try_wait().expect("try_wait sidecar") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            panic!("{scenario}: sidecar stayed alive\nstderr:\n{}", proc.stderr());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn sidecar_cmd(kernel: &TestKernel, character: &str, backend: &str, label: &str, cwd: &Path) -> Command {
     let mut cmd = Command::new(ACP_BIN);
     cmd.args(["sidecar", "--connect", "--host", "127.0.0.1", "--port"])
@@ -459,6 +472,91 @@ fn shell_call(id: &str, command: &str) -> Vec<StreamEvent> {
 
 fn reply(text: &str) -> Vec<StreamEvent> {
     vec![StreamEvent::TextStart, StreamEvent::TextDelta(text.into()), StreamEvent::TextEnd, done("end_turn")]
+}
+
+fn flag_value<'a>(args: &'a [Value], flag: &str) -> Option<&'a str> {
+    args.windows(2).find(|pair| pair[0].as_str() == Some(flag)).and_then(|pair| pair[1].as_str())
+}
+
+fn declared_mcp_env(mcp: &Value) -> std::collections::HashMap<String, String> {
+    mcp["env"]
+        .as_array()
+        .expect("declared mcpServers env array")
+        .iter()
+        .map(|entry| {
+            (
+                entry["name"].as_str().expect("declared env name").to_string(),
+                entry["value"].as_str().expect("declared env value").to_string(),
+            )
+        })
+        .collect()
+}
+
+fn full_turn_reports(kernel: &TestKernel, ctx: ContextId) -> Vec<Value> {
+    kernel
+        .blocks(ctx)
+        .into_iter()
+        .filter(|block| {
+            block.kind == BlockKind::Text
+                && block.role == Role::Model
+                && block.content.starts_with("FULL_TURN:")
+        })
+        .map(|block| parse_prefixed_json(&block.content, "FULL_TURN:"))
+        .collect()
+}
+
+fn agy_model_refusal_case(
+    kernel: &TestKernel,
+    label: &str,
+    fixture_args: &[&str],
+    details: &[&str],
+) {
+    let cwd = workspace();
+    let mut cmd = sidecar_cmd(kernel, "gemini", "agy", label, cwd.path());
+    cmd.args(["--no-mcp", "--", ACP_FIXTURE, "--flavor", "agy"]);
+    cmd.args(fixture_args.iter().copied());
+    let mut sidecar = SidecarProc::spawn(cmd);
+
+    let ctx = kernel.wait_for_driver(label);
+    kernel.kj_ok(&["drive", label, "--effort", "high", "--prompt", "EMIT_FULL_TURN"]);
+
+    let status = expect_sidecar_exit(&mut sidecar, label);
+    let stderr = sidecar.stderr();
+    assert!(!status.success(), "{label}: expected non-zero driver exit\nstderr:\n{stderr}");
+    assert!(
+        stderr.to_ascii_lowercase().contains("model"),
+        "{label}: expected model refusal in driver stderr\nstderr:\n{stderr}"
+    );
+    kernel.wait_for_block_containing(ctx, "ACP model verification failed before prompt");
+    let failure = kernel
+        .blocks(ctx)
+        .into_iter()
+        .find(|block| {
+            block.kind == BlockKind::Error
+                && block.content.contains("ACP model verification failed before prompt")
+        })
+        .unwrap_or_else(|| panic!("{label}: no error block with the model verification prefix"));
+    for detail in details {
+        assert!(
+            failure.content.contains(detail),
+            "{label}: failure must name {detail:?}: {}",
+            failure.content
+        );
+    }
+    kernel.wait_for_idle(ctx);
+    assert!(!kernel.kernel.turn_in_flight(ctx), "{label}: failed turn must not leave a stuck lease");
+    assert!(
+        !kernel.blocks(ctx).iter().any(|b| b.content.contains("FULL_TURN:")),
+        "{label}: refusal must happen before prompt"
+    );
+    assert!(
+        !kernel.blocks(ctx).iter().any(|b| b.role == Role::Model && b.kind == BlockKind::Text),
+        "{label}: refusing turn must record no model response"
+    );
+    assert!(
+        kernel.db.lock().get_context_usage(ctx).expect("get context usage").is_none(),
+        "{label}: refusing turn must not record successful usage"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -554,46 +652,79 @@ fn claude_backend_scrubs_anthropic_key_isolates_hooks_and_sets_accept_edits_mode
 
 #[test]
 fn permission_requests_bridge_to_kj_ledger_and_remember_rules() {
+    use approval_ledger::types::{ApprovalRow, ApprovalStatus, Origin};
+
     let kernel = TestKernel::start(vec![], true);
     let cwd = workspace();
     let mut cmd = sidecar_cmd(&kernel, "gemini", "agy", "perm-work", cwd.path());
     cmd.args(["--no-mcp", "--", ACP_FIXTURE, "--flavor", "agy"]);
     let _sidecar = SidecarProc::spawn(cmd);
 
+    let show_ask = |id: &str| kernel.kj_ok(&["ledger", "show", id, "--json"]);
+    let assert_rule_audit = |stage: &str, row: &ApprovalRow| {
+        assert_eq!(row.origin, Origin::Hook, "{stage}: {row:?}");
+        assert_eq!(row.hook_id.as_deref(), Some("agy-acp"), "{stage}: {row:?}");
+        assert_eq!(row.status, ApprovalStatus::Allowed, "{stage}: {row:?}");
+        assert!(row.decided_by.is_none(), "{stage}: {row:?}");
+        assert!(row.auto_reason.as_deref().is_some_and(|reason| {
+            reason.starts_with("gate policy: user rule allows the exact statement (rule ")
+        }), "{stage}: {row:?}");
+        let detail = show_ask(&row.request_id);
+        assert_eq!(detail.get("redeemed_at"), Some(&Value::Null), "{stage}: {detail}");
+    };
+
     let ctx = kernel.wait_for_driver("perm-work");
     kernel.kj_ok(&["drive", "perm-work", "--prompt", "ASK_PERMISSION"]);
     let ask_id = kernel.wait_for_pending_hook_ask(ctx);
     let asks = kernel.hook_asks(ctx);
-    assert_eq!(asks.len(), 1);
-    assert!(asks[0].auto_reason.is_none());
+    assert_eq!(asks.len(), 1, "initial permission request: {asks:?}");
+    assert_eq!(asks[0].request_id, ask_id);
+    assert_eq!(asks[0].status, ApprovalStatus::Pending, "initial permission request: {asks:?}");
+    assert!(asks[0].auto_reason.is_none(), "initial permission request: {asks:?}");
+    assert_eq!(show_ask(&ask_id).get("redeemed_at"), Some(&Value::Null));
 
     kernel.kj_ok(&["ledger", "allow", &ask_id, "--remember", "session"]);
     let first = kernel.wait_for_block_containing(ctx, "PERMISSION_OUTCOME:");
     kernel.wait_for_idle(ctx);
     assert!(first.contains("allow_once"), "unexpected outcome: {first}");
 
-    // Second identical request bypasses human review via the remembered rule
-    // while recording a policy auto-allowed audit row (`decided_by: None`).
+    // The covered retry spends the reviewer answer and records its own policy decision.
+    let settled = show_ask(&ask_id);
+    assert_eq!(settled["status"], "allowed", "settled reviewer ask: {settled}");
+    assert_eq!(settled["origin"], "hook", "settled reviewer ask: {settled}");
+    assert_eq!(settled["remember_scope"], "session", "settled reviewer ask: {settled}");
+    assert!(settled["decided_by"].is_string(), "settled reviewer ask: {settled}");
+    assert!(settled["redeemed_at"].is_number(), "retry must spend ask {ask_id}: {settled}");
+    let after_retry = kernel.hook_asks(ctx);
+    let retry_rows: Vec<_> = after_retry.iter().filter(|row| row.request_id != ask_id).collect();
+    let [retry_audit] = retry_rows.as_slice() else {
+        panic!("expected one new Hook row before the second prompt; original {ask_id}, rows: {after_retry:?}");
+    };
+    assert_rule_audit("first request's gate retry", retry_audit);
+
+    // A fresh identical request adds just one audit row and one permission outcome.
     kernel.kj_ok(&["drive", "perm-work", "--prompt", "ASK_PERMISSION SECOND_ASK"]);
     kernel.wait_for_idle(ctx);
     let asks = kernel.hook_asks(ctx);
-    let escalated = asks.iter().filter(|r| r.auto_reason.is_none()).count();
-    let auto_allowed = asks
-        .iter()
-        .filter(|r| {
-            r.auto_reason.is_some()
-                && r.decided_by.is_none()
-                && r.status == approval_ledger::types::ApprovalStatus::Allowed
-        })
-        .count();
-    assert_eq!(escalated, 1, "remembered rule must not escalate a second human ask");
-    assert_eq!(auto_allowed, 1, "remembered rule must record one policy auto-allowed audit row");
-    let outcomes: Vec<String> = kernel
-        .blocks(ctx)
-        .into_iter()
-        .filter(|b| b.content.contains("PERMISSION_OUTCOME:"))
-        .map(|b| b.content)
-        .collect();
+    let prior_ids = [&ask_id, &retry_audit.request_id];
+    for id in prior_ids {
+        assert!(asks.iter().any(|row| &row.request_id == id), "missing prior row {id}: {asks:?}");
+    }
+    let fresh_rows: Vec<_> = asks.iter().filter(|row| !prior_ids.contains(&&row.request_id)).collect();
+    let [fresh_audit] = fresh_rows.as_slice() else {
+        panic!("expected one new Hook row after the second prompt; before: {after_retry:?}, after: {asks:?}");
+    };
+    assert_rule_audit("fresh identical request", fresh_audit);
+    assert_eq!(fresh_audit.auto_reason, retry_audit.auto_reason, "both gate passes must name the same rule");
+    assert_eq!(show_ask(&ask_id)["redeemed_at"], settled["redeemed_at"], "fresh request must not change redemption of {ask_id}");
+
+    let permission_outcomes = || -> Vec<String> {
+        kernel.blocks(ctx).into_iter()
+            .filter(|b| b.content.contains("PERMISSION_OUTCOME:"))
+            .map(|b| b.content)
+            .collect()
+    };
+    let outcomes = permission_outcomes();
     assert_eq!(outcomes.len(), 2, "expected two permission outcomes, got: {outcomes:?}");
     assert!(outcomes[1].contains("allow_once"), "unexpected second outcome: {:?}", outcomes[1]);
 
@@ -603,13 +734,8 @@ fn permission_requests_bridge_to_kj_ledger_and_remember_rules() {
     assert_eq!(kernel.hook_asks(ctx).iter().filter(|r| r.auto_reason.is_none()).count(), 2);
     kernel.kj_ok(&["ledger", "deny", &deny_ask_id, "--reason", "not permitted"]);
     kernel.wait_for_idle(ctx);
-    assert_eq!(kernel.ask_status(&deny_ask_id), approval_ledger::types::ApprovalStatus::Denied);
-    let outcomes: Vec<String> = kernel
-        .blocks(ctx)
-        .into_iter()
-        .filter(|b| b.content.contains("PERMISSION_OUTCOME:"))
-        .map(|b| b.content)
-        .collect();
+    assert_eq!(kernel.ask_status(&deny_ask_id), ApprovalStatus::Denied);
+    let outcomes = permission_outcomes();
     assert_eq!(outcomes.len(), 3, "expected three permission outcomes, got: {outcomes:?}");
     assert!(outcomes[2].contains("reject_once"), "unexpected deny outcome: {:?}", outcomes[2]);
 }
@@ -883,4 +1009,266 @@ fn enrolled_performer_key_queues_concurrent_drives_and_preserves_reattach_histor
     assert!(card.contains("<prior_context_tail>"), "{card}");
     assert!(card.contains("FIRST_TURN"), "{card}");
     assert!(card.contains("SECOND_QUEUED_TURN"), "{card}");
+}
+
+#[test]
+fn sidecar_identity_pins_match_child_env_and_mcp_declaration() {
+    let kernel = TestKernel::start(vec![], false);
+    let cwd = workspace();
+    let mut cmd = sidecar_cmd(&kernel, "gemini", "agy", "pins-work", cwd.path());
+    cmd.args(["--", ACP_FIXTURE, "--flavor", "agy"])
+        .env("KAIJUTSU_SIDECAR_CONTEXT", "decoy-sidecar-context")
+        .env("KAIJUTSU_PARENT", "decoy-parent")
+        .env("KAIJUTSU_AGENT", "decoy-agent")
+        .env("KAIJUTSU_SESSION", "decoy-session")
+        .env("KAIJUTSU_CHARACTER", "decoy-character");
+    let _sidecar = SidecarProc::spawn(cmd);
+
+    let ctx = kernel.wait_for_driver("pins-work");
+    kernel.kj_ok(&["drive", "pins-work", "--prompt", "REPORT_STATE"]);
+    let text = kernel.wait_for_block_containing(ctx, "STATE:");
+    kernel.wait_for_idle(ctx);
+    let report = parse_prefixed_json(&text, "STATE:");
+
+    let session = {
+        let db = kernel.db.lock();
+        db.list_agent_sessions(Some("agy-acp"))
+            .expect("list agent sessions")
+            .into_iter()
+            .find(|row| row.context_id == ctx && row.is_top_level())
+            .expect("sidecar agent session binding")
+            .session_id
+    };
+    let parent = kernel
+        .db
+        .lock()
+        .get_character_by_name(ROOT)
+        .expect("root character")
+        .expect("root character exists")
+        .root_ctx
+        .expect("root context");
+    let parent_id = parent.to_hex();
+    let expected = json!({
+        "KAIJUTSU_SIDECAR_CONTEXT": ctx.to_hex(),
+        "KAIJUTSU_PARENT": parent_id.clone(),
+        "KAIJUTSU_AGENT": "agy-acp",
+        "KAIJUTSU_SESSION": session.clone(),
+        "KAIJUTSU_CHARACTER": "gemini",
+    });
+    assert_eq!(report["identity_env"], expected, "child process identity pins");
+
+    let servers = report["mcpServers"].as_array().expect("mcpServers array");
+    assert_eq!(servers.len(), 1, "expected one declared kaijutsu MCP server: {servers:?}");
+    let mcp = &servers[0];
+    let stdio = serde_json::from_value::<agent_client_protocol::v1::schema::McpServerStdio>(mcp.clone())
+        .unwrap_or_else(|e| panic!("declared MCP server is not valid ACP stdio wire: {e}: {mcp}"));
+    assert_eq!(stdio.name, "kaijutsu", "declared MCP name: {mcp}");
+    assert!(!stdio.command.as_os_str().is_empty(), "declared MCP command: {mcp}");
+    let declared = declared_mcp_env(mcp);
+    for (key, value) in expected.as_object().expect("expected identity object") {
+        assert_eq!(
+            declared.get(key).map(String::as_str),
+            value.as_str(),
+            "declared mcpServers.env {key}: {mcp}"
+        );
+    }
+    let args = mcp["args"].as_array().expect("declared MCP args array");
+    assert_eq!(flag_value(args, "--session"), Some(session.as_str()), "mcp argv session: {mcp}");
+    assert_eq!(flag_value(args, "--agent"), Some("agy-acp"), "mcp argv agent: {mcp}");
+    assert_eq!(flag_value(args, "--character"), Some("gemini"), "mcp argv character: {mcp}");
+    assert_eq!(flag_value(args, "--parent"), Some(parent_id.as_str()), "mcp argv parent: {mcp}");
+}
+
+#[test]
+fn no_mcp_scrubs_inherited_identity_pins() {
+    let kernel = TestKernel::start(vec![], false);
+    let cwd = workspace();
+    let mut cmd = sidecar_cmd(&kernel, "gemini", "agy", "scrub-pins-work", cwd.path());
+    cmd.args(["--no-mcp", "--", ACP_FIXTURE, "--flavor", "agy"])
+        .env("KAIJUTSU_SIDECAR_CONTEXT", "decoy-sidecar-context")
+        .env("KAIJUTSU_PARENT", "decoy-parent")
+        .env("KAIJUTSU_AGENT", "decoy-agent")
+        .env("KAIJUTSU_SESSION", "decoy-session")
+        .env("KAIJUTSU_CHARACTER", "decoy-character");
+    let _sidecar = SidecarProc::spawn(cmd);
+
+    let ctx = kernel.wait_for_driver("scrub-pins-work");
+    kernel.kj_ok(&["drive", "scrub-pins-work", "--prompt", "REPORT_STATE"]);
+    let text = kernel.wait_for_block_containing(ctx, "STATE:");
+    kernel.wait_for_idle(ctx);
+    let report = parse_prefixed_json(&text, "STATE:");
+
+    assert_eq!(
+        report["identity_env"],
+        json!({
+            "KAIJUTSU_SIDECAR_CONTEXT": null,
+            "KAIJUTSU_PARENT": null,
+            "KAIJUTSU_AGENT": null,
+            "KAIJUTSU_SESSION": null,
+            "KAIJUTSU_CHARACTER": null,
+        }),
+        "--no-mcp must clear inherited identity pins from the child env"
+    );
+    assert_eq!(report["mcpServers"], json!([]), "--no-mcp declares no MCP servers");
+}
+
+#[test]
+fn agy_default_model_is_gemini_4_neon_even_when_fixture_defaults_elsewhere() {
+    let kernel = TestKernel::start(vec![], false);
+    let cwd = workspace();
+    let mut cmd = sidecar_cmd(&kernel, "gemini", "agy", "model-default-work", cwd.path());
+    cmd.args(["--no-mcp", "--", ACP_FIXTURE, "--flavor", "agy"]);
+    let _sidecar = SidecarProc::spawn(cmd);
+
+    let ctx = kernel.wait_for_driver("model-default-work");
+    kernel.kj_ok(&["drive", "model-default-work", "--prompt", "EMIT_FULL_TURN"]);
+    let text = kernel.wait_for_block_containing(ctx, "FULL_TURN:");
+    kernel.wait_for_idle(ctx);
+    let report = parse_prefixed_json(&text, "FULL_TURN:");
+    assert_eq!(report["model"], "gemini-4-neon", "agy default must select Neon: {report}");
+    assert_eq!(report["model_requests"], json!(["gemini-4-neon"]), "default model request: {report}");
+    let usage = kernel
+        .db
+        .lock()
+        .get_context_usage(ctx)
+        .expect("get context usage")
+        .expect("context usage recorded");
+    assert_eq!(usage.model, "gemini-4-neon", "selected model recorded for turn: {usage:?}");
+}
+
+#[test]
+fn agy_explicit_model_override_selects_requested_model() {
+    let kernel = TestKernel::start(vec![], false);
+    let cwd = workspace();
+    let mut cmd = sidecar_cmd(&kernel, "gemini", "agy", "model-override-work", cwd.path());
+    cmd.args(["--model", "gemini-3-flash", "--no-mcp", "--", ACP_FIXTURE, "--flavor", "agy"]);
+    let _sidecar = SidecarProc::spawn(cmd);
+
+    let ctx = kernel.wait_for_driver("model-override-work");
+    kernel.kj_ok(&["drive", "model-override-work", "--prompt", "EMIT_FULL_TURN"]);
+    let text = kernel.wait_for_block_containing(ctx, "FULL_TURN:");
+    kernel.wait_for_idle(ctx);
+    let report = parse_prefixed_json(&text, "FULL_TURN:");
+    assert_eq!(report["model"], "gemini-3-flash", "explicit --model must override the default: {report}");
+    assert_eq!(report["model_requests"], json!(["gemini-3-flash"]), "override model request: {report}");
+    let usage = kernel
+        .db
+        .lock()
+        .get_context_usage(ctx)
+        .expect("get context usage")
+        .expect("context usage recorded");
+    assert_eq!(usage.model, "gemini-3-flash", "override model recorded for turn: {usage:?}");
+}
+
+#[test]
+fn agy_failing_model_selection_stops_before_work() {
+    let kernel = TestKernel::start(vec![], false);
+    let cwd = workspace();
+
+    let mut unadvertised = sidecar_cmd(&kernel, "gemini", "agy", "model-unadvertised-work", cwd.path());
+    unadvertised.args([
+        "--model",
+        "gemini-9-unadvertised",
+        "--no-mcp",
+        "--",
+        ACP_FIXTURE,
+        "--flavor",
+        "agy",
+    ]);
+    let mut proc = SidecarProc::spawn(unadvertised);
+    let status = expect_sidecar_exit(&mut proc, "unadvertised model");
+    let stderr = proc.stderr();
+    assert!(!status.success(), "unadvertised model must not succeed\nstderr:\n{stderr}");
+    assert!(stderr.to_ascii_lowercase().contains("model"), "expected model refusal\nstderr:\n{stderr}");
+
+    let mut mismatch = sidecar_cmd(&kernel, "gemini", "agy", "model-mismatch-work", cwd.path());
+    mismatch.args(["--no-mcp", "--", ACP_FIXTURE, "--flavor", "agy", "--model-ack-mismatch"]);
+    let mut proc = SidecarProc::spawn(mismatch);
+    let status = expect_sidecar_exit(&mut proc, "mismatched model ack");
+    let stderr = proc.stderr();
+    assert!(!status.success(), "mismatched model ack must not succeed\nstderr:\n{stderr}");
+    assert!(stderr.to_ascii_lowercase().contains("model"), "expected model refusal\nstderr:\n{stderr}");
+
+    let mut absent = sidecar_cmd(&kernel, "gemini", "agy", "model-absent-work", cwd.path());
+    absent.args(["--no-mcp", "--", ACP_FIXTURE, "--flavor", "agy", "--omit-model-option"]);
+    let mut proc = SidecarProc::spawn(absent);
+    let status = expect_sidecar_exit(&mut proc, "absent model selector");
+    let stderr = proc.stderr();
+    assert!(!status.success(), "absent model selector must not succeed\nstderr:\n{stderr}");
+    assert!(stderr.to_ascii_lowercase().contains("model"), "expected model refusal\nstderr:\n{stderr}");
+}
+
+#[test]
+fn agy_effort_reply_model_drift_stops_before_prompt_and_fails_turn() {
+    let kernel = TestKernel::start(vec![], false);
+    agy_model_refusal_case(
+        &kernel,
+        "model-drift-work",
+        &["--effort-model-drift", "gemini-3-pro"],
+        &["gemini-3-pro", "gemini-4-neon"],
+    );
+}
+
+#[test]
+fn agy_same_session_config_update_conflict_refuses_prompt() {
+    let kernel = TestKernel::start(vec![], false);
+    agy_model_refusal_case(
+        &kernel,
+        "config-conflict-work",
+        &["--effort-notify-model", "gemini-3-pro"],
+        &["gemini-3-pro", "gemini-4-neon"],
+    );
+}
+
+#[test]
+fn agy_foreign_session_config_update_does_not_change_parent_or_usage() {
+    let kernel = TestKernel::start(vec![], false);
+    let cwd = workspace();
+    let mut cmd = sidecar_cmd(&kernel, "gemini", "agy", "foreign-config-work", cwd.path());
+    cmd.args([
+        "--no-mcp",
+        "--",
+        ACP_FIXTURE,
+        "--flavor",
+        "agy",
+        "--foreign-config-notify",
+        "gemini-3-pro",
+    ]);
+    let _sidecar = SidecarProc::spawn(cmd);
+
+    let ctx = kernel.wait_for_driver("foreign-config-work");
+    kernel.kj_ok(&["drive", "foreign-config-work", "--prompt", "EMIT_FULL_TURN FIRST_PARENT_TURN"]);
+    kernel.wait_for_block_containing(ctx, "FULL_TURN:");
+    kernel.wait_for_idle(ctx);
+    assert_eq!(full_turn_reports(&kernel, ctx).len(), 1, "first parent turn must complete");
+
+    kernel.kj_ok(&["drive", "foreign-config-work", "--prompt", "EMIT_FULL_TURN SECOND_PARENT_TURN"]);
+    kernel.wait_for_idle(ctx);
+    let reports = full_turn_reports(&kernel, ctx);
+    assert_eq!(
+        reports.len(),
+        2,
+        "foreign config update must not stop the second parent turn: {reports:?}"
+    );
+    for report in &reports {
+        assert_eq!(report["model"], "gemini-4-neon", "parent selector must stay Neon: {report}");
+    }
+    let usage = kernel
+        .db
+        .lock()
+        .get_context_usage(ctx)
+        .expect("get context usage")
+        .expect("context usage recorded");
+    assert_eq!(usage.model, "gemini-4-neon", "usage must record the parent model: {usage:?}");
+}
+
+#[test]
+fn agy_effort_reply_model_selector_id_change_refuses_prompt() {
+    let kernel = TestKernel::start(vec![], false);
+    agy_model_refusal_case(
+        &kernel,
+        "selector-switch-work",
+        &["--effort-selector-id-switch", "runtime_model"],
+        &["runtime_model", "selector"],
+    );
 }

@@ -23,6 +23,7 @@ pub mod kaishd_capnp {
 
 mod audit;
 mod backend;
+mod guarded_commit;
 mod mounts;
 mod ops;
 mod rpc;

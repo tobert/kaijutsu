@@ -99,6 +99,7 @@ impl TailFilter {
 #[command(
     name = "wait",
     about = "Wait for selected work, a turn, shell operation, ask, kaish job, incoming drift, board post, or timer.",
+    after_help = "In a model's standalone foreground shell, a new prompt can end a context, --operation, --ask or --job wait early. A report with resolved_by: input means the wait ended, not the work. Check the same target again for the result.",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -319,6 +320,27 @@ fn build_tail(
     (kept, omitted)
 }
 
+// Subscribe on each pass through the park loop. A notification only asks us
+// to recheck the target and the caller's current ingress, in that order.
+struct PromptWake(Option<tokio::sync::watch::Receiver<bool>>);
+
+impl PromptWake {
+    fn subscribe(dispatcher: &KjDispatcher, caller: &KjCaller) -> Self {
+        Self(caller.inv.foreground_shell_turn().and_then(|(context, turn)| {
+            dispatcher.kernel().turns().watch_pending_submit(context, turn)
+        }))
+    }
+
+    fn pending(&self) -> bool {
+        self.0.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    async fn changed(self) {
+        let Some(mut rx) = self.0 else { return std::future::pending().await };
+        let _ = rx.changed().await;
+    }
+}
+
 impl KjDispatcher {
     pub(crate) async fn dispatch_wait(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         // A bare `kj wait` is valid — it waits on the current context — so an
@@ -444,43 +466,57 @@ impl KjDispatcher {
             // between a tool result landing and the next model block is a
             // live LLM round trip during which nothing is `Running` even
             // though the turn is very much still going.
-            match self.pending_ask_for(target, caller.inv.actor_id) {
-                Ok(Some(ask)) => return self.ask_report(target, &blocks, since_idx, &parsed, ask, started),
-                Ok(None) => {}
+            let ask = match self.pending_ask_for(target, caller.inv.actor_id) {
+                Ok(ask) => ask,
                 Err(e) => return KjResult::Err(format!("kj wait: {e}")),
+            };
+            let prompt = PromptWake::subscribe(self, caller);
+            let input = prompt.pending();
+            // An accepted prompt is already in our log. Even if a poll or an
+            // ask wins, don't echo it as tool output before mailbox delivery.
+            // Ending the report at the incoming cursor also keeps it unread.
+            let at_cursor = &blocks[..since_idx.map_or(0, |i| i + 1)];
+            let visible = if input && caller.inv.context_id == Some(target) { at_cursor } else { &blocks[..] };
+            if let Some(ask) = ask {
+                return self.ask_report(target, visible, since_idx, &parsed, ask, started);
             }
 
             // A deferred rotation still settling holds the label after its turn
             // is gone: the wait is not over until the label has moved.
             let in_flight = self.kernel().turn_in_flight(target) || self.kernel().turns().rotation_settling(target);
             if !in_flight && let Some((status, detail, output)) = &terminal {
-                return self.wait_report(target, &blocks, since_idx, &parsed, status,
+                return self.wait_report(target, visible, since_idx, &parsed, status,
                     Some(detail.clone()), output.clone(), "event", started);
             }
             if turn_ran_and_settled(&blocks, floor, in_flight) {
                 return self.wait_report(
-                    target, &blocks, since_idx, &parsed, "completed", None, None, "log", started,
+                    target, visible, since_idx, &parsed, "completed", None, None, "log", started,
                 );
             }
 
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return self.wait_report(
-                    target, &blocks, since_idx, &parsed, "running", None, None, "timeout", started,
+                    target, visible, since_idx, &parsed, "running", None, None, "timeout", started,
                 );
             }
 
-            // A closed or terminated subscription must not turn polling into
-            // a busy loop. The log and turn registry remain readable.
-            if !bus_open {
-                tokio::time::sleep(remaining.min(QUIET)).await;
-                continue;
+            if caller.cancel.is_cancelled() {
+                return KjResult::Err("kj wait: cancelled".into());
             }
+            if input {
+                return self.wait_report(target, at_cursor, since_idx, &parsed, "running",
+                    Some("new prompt in this turn".into()), None, "input", started);
+            }
+
+            // A closed subscription must not spin or disable the other wakes.
             let msg = tokio::select! {
-                msg = tokio::time::timeout(remaining.min(QUIET), sub.recv()) => match msg {
-                    Ok(Some(msg)) => msg,
-                    Ok(None) => { bus_open = false; continue; }
-                    Err(_) => continue,
+                _ = caller.cancel.cancelled() => return KjResult::Err("kj wait: cancelled".into()),
+                _ = prompt.changed() => continue,
+                _ = tokio::time::sleep(remaining.min(QUIET)) => continue,
+                msg = sub.recv(), if bus_open => match msg {
+                    Some(msg) => msg,
+                    None => { bus_open = false; continue; }
                 },
                 event = ledger.recv_event(), if ledger_open => {
                     if event.is_none() { ledger_open = false; }
@@ -672,7 +708,15 @@ impl KjDispatcher {
                 ("job", id.to_string(), settled, serde_json::json!(job))
             };
             let timed_out = !settled && tokio::time::Instant::now() >= deadline;
-            if settled || timed_out {
+            let prompt = if settled || timed_out {
+                PromptWake(None)
+            } else if caller.cancel.is_cancelled() {
+                return KjResult::Err("kj wait: cancelled".into());
+            } else {
+                PromptWake::subscribe(self, caller)
+            };
+            let input = prompt.pending();
+            if settled || timed_out || input {
                 let status = if settled { "done" } else { "running" };
                 let mut message = format!("{kind} {id}: {status}");
                 if settled && let Some(outcome) = outcome {
@@ -690,18 +734,22 @@ impl KjDispatcher {
                 if timed_out {
                     message.push_str("\nTimeout reached.");
                 }
-                return KjResult::ok_with_data(
-                    message,
-                    serde_json::json!({
-                        "kind": kind, "id": id, "context_id": context_id,
-                        "status": status, "timed_out": timed_out, "state": state,
-                        "elapsed_ms": started.elapsed().as_millis() as u64,
-                    }),
-                );
+                let mut data = serde_json::json!({
+                    "kind": kind, "id": id, "context_id": context_id,
+                    "status": status, "timed_out": timed_out, "state": state,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                });
+                if input {
+                    message.push_str("\nWait ended for a new prompt in this turn.");
+                    data["resolved_by"] = serde_json::json!("input");
+                }
+                return KjResult::ok_with_data(message, data);
             }
             // State is authoritative. Quiet polling recovers missed events and
             // observes job completion without consuming its result or handle.
             tokio::select! {
+                _ = caller.cancel.cancelled() => return KjResult::Err("kj wait: cancelled".into()),
+                _ = prompt.changed() => {}
                 _ = tokio::time::sleep_until(deadline) => {}
                 _ = tokio::time::sleep(QUIET) => {}
                 event = ledger.recv_event(), if args.ask.is_some() => {
@@ -1830,6 +1878,91 @@ mod tests {
         approval_ledger::decide::abandon(d.kernel_db().lock().conn_for_ledger(), &request, None).unwrap();
         let closed = d.dispatch(&args, &c).await;
         assert!(closed.message().contains("done (abandoned)"), "{}", closed.message());
+    }
+
+    #[tokio::test]
+    async fn pending_prompt_yields_a_wait_without_advancing_its_cursor_or_consuming_work() {
+        use crate::runtime::turn_state::{LiveInput, Wake};
+
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let ctx = register_context(&d, Some("waiter"), None, principal);
+        let other = register_context(&d, Some("worker"), None, principal);
+        seed(&d, other, principal, &[
+            (Role::User, BlockKind::Text, Status::Done, "start"),
+            (Role::User, BlockKind::Text, Status::Done, "still unread"),
+        ]);
+        let cursor = d.block_store().block_snapshots(other).unwrap()[0].id.to_key();
+        let turns = d.kernel().turns();
+        let lease = turns.begin(ctx);
+        turns.open_ingress(ctx, lease.id(), lease.interrupt());
+        let mut caller = performer_caller(&d, ctx);
+        caller.inv.bind_turn(lease.id(), Some(1));
+        caller.inv.tool_call = Some(BlockId::new(ctx, caller.inv.actor_id, 1));
+        let origin = caller.inv.bound_shell_origin().unwrap();
+        caller.inv = caller.inv.with_shell_origin(Some(origin));
+        seed(&d, ctx, principal, &[
+            (Role::User, BlockKind::Text, Status::Done, "previous prompt"),
+            (Role::User, BlockKind::Text, Status::Done, "undelivered prompt"),
+        ]);
+        let own = d.block_store().block_snapshots(ctx).unwrap();
+        let input = LiveInput {
+            block: own[1].id,
+            wake: Wake::Submit { principal, session: caller.inv.session_id },
+        };
+        assert!(turns.offer_input(ctx, input.clone()));
+
+        let wait = [s("wait"), s("worker"), s("--since"), cursor.clone(), s("--timeout"), s("1")];
+        let result = d.dispatch(&wait, &caller).await;
+        let data = data_of(&result);
+        assert_eq!(data["resolved_by"], "input", "{}", result.message());
+        assert_eq!(data["cursor"], cursor);
+        assert_eq!(data["blocks"], serde_json::json!([]));
+        assert!(!result.message().contains("still unread"));
+
+        // A poll or a reviewable ask can win the race without turning a
+        // pending prompt into a second copy in the model's tool result.
+        let own_cursor = own[0].id.to_key();
+        let own_wait = [s("wait"), s("--since"), own_cursor.clone(), s("--timeout"), s("0")];
+        let snapshot = d.dispatch(&own_wait, &caller).await;
+        let ask = pending_ask(&d, ctx, PrincipalId::new(), caller.inv.actor_id);
+        let review = d.dispatch(&own_wait, &caller).await;
+        for (report, reason) in [(snapshot, "timeout"), (review, "ledger")] {
+            let data = data_of(&report);
+            assert_eq!(data["resolved_by"], reason);
+            assert!(!format!("{} {data}", report.message()).contains("undelivered prompt"), "{reason}: {data}");
+            assert_eq!(data["cursor"], own_cursor);
+        }
+        let args = [s("wait"), s("--ask"), ask.clone(), s("--timeout"), s("1")];
+        let data = data_of(&d.dispatch(&args, &caller).await);
+        assert_eq!(data["resolved_by"], "input");
+        assert_eq!(data["timed_out"], false);
+        assert_eq!(data["state"]["status"], "pending");
+        let mut poll = args.clone();
+        poll[4] = s("0");
+        assert_eq!(data_of(&d.dispatch(&poll, &caller).await)["timed_out"], true);
+        approval_ledger::decide::abandon(d.kernel_db().lock().conn_for_ledger(), &ask, None).unwrap();
+        assert_eq!(data_of(&d.dispatch(&args, &caller).await)["status"], "done");
+
+        let jobs = d.kernel().context_job_manager(ctx);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let job = jobs.register("echo complete".to_string(), rx).await;
+        let args = [s("wait"), s("--job"), job.0.to_string(), s("--timeout"), s("1")];
+        assert_eq!(data_of(&d.dispatch(&args, &caller).await)["resolved_by"], "input");
+        tx.send(kaish_kernel::interpreter::ExecResult::success("complete")).unwrap();
+        assert_eq!(jobs.wait(job).await.unwrap().text_out(), "complete");
+
+        caller.cancel.cancel();
+        assert!(!d.dispatch(&wait, &caller).await.is_ok());
+        assert_eq!(turns.close_ingress(ctx, lease.id()), vec![input]);
+    }
+
+    #[tokio::test]
+    async fn wait_help_distinguishes_a_prompt_from_work_completion() {
+        let d = test_dispatcher().await;
+        let ctx = register_context(&d, Some("wait-help"), None, PrincipalId::new());
+        let result = d.dispatch(&[s("wait"), s("--help")], &performer_caller(&d, ctx)).await;
+        assert!(result.is_ok() && result.message().contains("resolved_by: input"), "{}", result.message());
     }
 
     /// An ask the waiter cannot answer does not end its wait.

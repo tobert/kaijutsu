@@ -2164,5 +2164,76 @@ CREATE TRIGGER council_decisions_advisory_check_update
          BEGIN
              SELECT RAISE(ABORT, 'council_decisions.advisory must be 0 or 1');
          END;
+CREATE TABLE workspace_projects (
+    workspace_id     BLOB NOT NULL PRIMARY KEY REFERENCES workspaces(workspace_id) ON DELETE RESTRICT,
+    revision         INTEGER NOT NULL CHECK (revision > 0),
+    export_revision  INTEGER NOT NULL DEFAULT 1 CHECK (export_revision BETWEEN 1 AND revision),
+    fingerprint      TEXT,
+    export           TEXT,
+    generation       TEXT,
+    accepted_root    TEXT,
+    accepted_profile TEXT,
+    start_rel_cwd    TEXT NOT NULL DEFAULT '',
+    defaults_json    TEXT NOT NULL DEFAULT '{}',
+    CHECK ((fingerprint IS NULL AND export IS NULL AND generation IS NULL
+            AND accepted_root IS NULL AND accepted_profile IS NULL AND start_rel_cwd = '')
+        OR (coalesce(fingerprint, '') <> '' AND coalesce(export, '') <> ''
+            AND coalesce(generation, '') <> '' AND coalesce(accepted_root, '') <> ''
+            AND coalesce(accepted_profile, '') IN ('read_only', 'exec')))
+);
+CREATE TABLE workspace_project_use (
+    workspace_id BLOB NOT NULL REFERENCES workspace_projects(workspace_id),
+    lineage_root BLOB NOT NULL REFERENCES characters(principal_id),
+    performer    BLOB NOT NULL REFERENCES characters(principal_id),
+    operations   INTEGER NOT NULL CHECK (operations BETWEEN 0 AND 7),
+    grant_id     BLOB NOT NULL UNIQUE CHECK (length(grant_id) = 16),
+    PRIMARY KEY (lineage_root, performer, workspace_id)
+);
+CREATE TABLE workspace_project_place (
+    workspace_id BLOB NOT NULL REFERENCES workspace_projects(workspace_id),
+    lineage_root BLOB NOT NULL REFERENCES characters(principal_id),
+    placer       BLOB NOT NULL REFERENCES characters(principal_id),
+    worker       BLOB NOT NULL REFERENCES characters(principal_id),
+    PRIMARY KEY (lineage_root, placer, worker, workspace_id)
+);
+CREATE TABLE context_project (
+    context_id            BLOB NOT NULL PRIMARY KEY REFERENCES contexts(context_id) ON DELETE CASCADE,
+    workspace_id          BLOB NOT NULL REFERENCES workspace_projects(workspace_id),
+    admitted_revision     INTEGER NOT NULL CHECK (admitted_revision > 0),
+    admitted_grant_id     BLOB NOT NULL CHECK (length(admitted_grant_id) = 16),
+    admitted_lineage_root BLOB NOT NULL REFERENCES characters(principal_id),
+    admitted_by           BLOB NOT NULL REFERENCES characters(principal_id),
+    pending_create        INTEGER NOT NULL DEFAULT 0 CHECK (pending_create IN (0, 1)),
+    defaults_json         TEXT NOT NULL DEFAULT '{}'
+);
 PRAGMA ignore_check_constraints = OFF;
 PRAGMA foreign_keys = ON;
+CREATE INDEX idx_context_project_grant ON context_project(admitted_grant_id);
+
+-- Only a new generation of the same export can change its root or profile.
+-- A change of destination invalidates all earlier admissions, even if a
+-- later edit restores the original destination.
+CREATE TRIGGER workspace_project_revision
+BEFORE UPDATE ON workspace_projects
+WHEN NEW.workspace_id IS NOT OLD.workspace_id OR NEW.revision <= OLD.revision
+  OR NEW.export_revision < OLD.export_revision
+  OR CASE WHEN NEW.fingerprint IS NOT OLD.fingerprint OR NEW.export IS NOT OLD.export
+                OR NEW.generation IS NOT OLD.generation
+          THEN NEW.export_revision <> NEW.revision
+          ELSE NEW.accepted_root IS NOT OLD.accepted_root OR NEW.accepted_profile IS NOT OLD.accepted_profile
+     END
+BEGIN
+    SELECT RAISE(ABORT, 'project changes require a new revision and export changes require a new generation');
+END;
+
+CREATE TRIGGER workspace_project_grant_immutable
+BEFORE UPDATE ON workspace_project_use
+BEGIN
+    SELECT RAISE(ABORT, 'revoke the project grant and issue a new one');
+END;
+CREATE TRIGGER workspace_project_grant_fresh
+BEFORE INSERT ON workspace_project_use
+WHEN EXISTS (SELECT 1 FROM context_project WHERE admitted_grant_id = NEW.grant_id)
+BEGIN
+    SELECT RAISE(ABORT, 'project grant ID already used for admission');
+END;

@@ -115,8 +115,22 @@ kj context set 'supervisor-lane' --guardian 'oss-guardian'  # or per context
 - **Bumper mode & streaks:** `[judge] mode = "bumper"` (default for model
   judges; `bump_limit = 1`, `escalate = { bumps = 2, minutes = 30 }`),
   `"gatekeeper"` (always asks; council default), or `"bump-only"`.
+- **Chat answers:** Chat guardians and reviewers are asked for one JSON object
+  with exactly four keys: `outcome`, `risk_level`, `user_authorization`, and
+  `rationale`. The reader also accepts that object inside a single `json`
+  Markdown fence if the provider reports a normal text completion. A fenced
+  answer is not a vote after an output limit or tool stop, or when the stop reason
+  is missing or unknown. Duplicate or extra keys, invalid values, and surrounding
+  prose are not votes in either form.
 - **Retries:** `[guardian] max_attempts` (default 3, range 1–3) within one
-  `deadline_ms` budget (default 30000 ms). Exhaustion is a miss, never an allow.
+  `deadline_ms` budget (default 30000 ms). A live Decisions panel can ask its
+  DeepSeek chat reviewer once more if a normal stop returned a malformed
+  object-shaped answer and both budgets have room. The correction sends the
+  same evidence with a fixed formatting instruction, never the rejected answer.
+  The protected panel evidence retains both replies when both arrive. Exhausting
+  the budget does not supply a vote; if the reviewer is down, the panel uses
+  its existing fallback. Direct guardians, other reviewer backends, and replay
+  do not get a format correction.
 - **Evidence & pinning:** One message of named sections (`# Stated bounds`,
   `# Transcript`, `# Recent commands`, `# Submission`, `# Resolved by the kernel`,
   `# Script: <path>`, `# Not shown`). Secret-like values are replaced with

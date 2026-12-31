@@ -1582,6 +1582,192 @@ async fn shell_turn_fixture(mock: MockClient, hooked: bool)
     (kernel, context, requester, actor, dispatcher)
 }
 
+#[tokio::test]
+async fn a_prompt_wakes_the_models_brief_operation_wait_without_settling_the_operation() {
+    let (kernel, context, requester, actor, _dispatcher) = shell_turn_fixture(MockClient::new("unused"), false).await;
+    let issuer = crate::mcp::CallContext::new(requester, context, SessionId::new(), kernel.id()).with_actor(actor, None);
+    let source = "echo watched-operation-source";
+    let receipt = crate::runtime::tool_command::create_background_operation(&kernel, &issuer, source, false).unwrap();
+    let watched = || kernel.shell_operations().get(&receipt.operation_id, context).unwrap().unwrap();
+    let pending = watched();
+    assert!(pending.completed_at.is_none() && pending.envelope.is_none());
+    let before = serde_json::to_value(pending).unwrap();
+
+    let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
+        vec![StreamEvent::ToolUse {
+            id: "watch-receipt".into(), name: "shell".into(), signature: None,
+            input: serde_json::json!({"command": format!("kj wait --operation '{}' --brief --timeout 60", receipt.operation_id)}),
+        }, done("tool_use")],
+        text_reply("ack"),
+    ]).recording_sent_messages();
+    let (mock, next) = mock.holding_call(1);
+    kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
+
+    let mut requested = kernel.turn_flows().subscribe("turn.requested");
+    let mut completed = kernel.turn_flows().subscribe("turn.completed");
+    let ledger = kernel.ledger_flows();
+    let subscribers = ledger.topic_subscribers("ledger.changed");
+    submit_text(&kernel, context, requester, "Watch the operation").await;
+    let first = tokio::time::timeout(Duration::from_secs(5), requested.recv()).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while ledger.topic_subscribers("ledger.changed") <= subscribers {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the model shell must enter the operation wait");
+
+    ledger.publish(crate::flows::LedgerFlow::Changed { generation: 1 });
+    assert!(tokio::time::timeout(Duration::from_millis(100), next.entered.notified()).await.is_err(),
+        "unrelated ledger churn must not end the wait");
+    let prompt = "Please report the current status";
+    submit_text(&kernel, context, requester, prompt).await;
+    tokio::time::timeout(Duration::from_secs(5), next.entered.notified()).await
+        .expect("accepted prompt must wake the model at the tool boundary while the operation is still running");
+
+    let requests = sent.lock().clone();
+    assert_eq!(requests.len(), 2);
+    let step = &requests[1];
+    let result = step.iter().enumerate().find_map(|(i, message)| {
+        let crate::llm::MessageContent::Blocks(blocks) = &message.content else { return None };
+        blocks.iter().find_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, content, is_error } if tool_use_id == "watch-receipt" => Some((i, content, is_error)),
+            _ => None,
+        })
+    });
+    let (result_at, text, is_error) = result.expect("the next request must include the wait result");
+    assert!(!*is_error && text.contains("running") && !text.contains("Timeout reached"), "{text}");
+    assert!(!text.contains(prompt) && !text.contains("watched-operation-source"), "brief wait leaked content: {text}");
+    assert!(step.iter().position(|m| user_text(m) == Some(prompt)).is_some_and(|i| i > result_at),
+        "the mailbox delivers the submitted prompt after the tool result: {step:?}");
+    assert_eq!(step.iter().filter(|m| user_text(m) == Some(prompt)).count(), 1);
+
+    let output = kernel.blocks().block_snapshots(context).unwrap().into_iter().find(|block| {
+        block.kind == BlockKind::ToolResult && block.tool_use_id.as_deref() == Some("watch-receipt")
+    }).expect("the wait result is retained");
+    let envelope = ShellEnvelope::from_tool_result(output.shell_envelope.as_deref().unwrap()).unwrap();
+    assert_eq!(envelope.exit_code, Some(0));
+    let data = envelope.data.expect("structured wait result");
+    assert_eq!(data["id"], receipt.operation_id.as_str());
+    assert_eq!(data["status"], "running");
+    assert_eq!(data["resolved_by"], "input");
+    assert_eq!(data["timed_out"], false);
+    assert_eq!(data["state"], serde_json::json!({
+        "receipt": {"ask_id": null}, "has_retention_error": false, "envelope": null,
+    }));
+    assert_eq!(serde_json::to_value(watched()).unwrap(), before, "the wait must not settle or change the operation");
+
+    next.release.notify_one();
+    let last = tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
+    assert_eq!(last.payload.turn_id(), first.payload.turn_id(), "the same turn must answer the prompt");
+    assert!(requested.try_recv().is_none(), "the prompt must not start a second turn");
+    kernel.shutdown_runtime_worker().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_prompt_wakes_a_standalone_bound_model_wait() {
+    bound_model_wait_with_pending_submit(false).await;
+}
+
+#[tokio::test]
+async fn a_compound_bound_model_wait_times_out_with_pending_submit() {
+    bound_model_wait_with_pending_submit(true).await;
+}
+
+async fn bound_model_wait_with_pending_submit(compound: bool) {
+    use crate::runtime::turn_state::Wake;
+
+    const CALL: &str = "wait-for-receipt";
+    const NOTE: &str = "Report the current status.";
+    const SOURCE: &str = "echo operation-fixture";
+    let (kernel, context, requester, actor, _dispatcher) = shell_turn_fixture(MockClient::new("unused"), false).await;
+    // A binding selects the direct kernel `kj` path without an online workspace provider.
+    kernel.kernel_db().lock().insert_execution_binding(context, &crate::execution::Binding {
+        provider: "fixture".into(), workspace: "project".into(), generation: "one".into(), fingerprint: "fixture".into(),
+    }).unwrap();
+    let issuer = crate::mcp::CallContext::new(requester, context, SessionId::new(), kernel.id()).with_actor(actor, None);
+    let receipt = crate::runtime::tool_command::create_background_operation(&kernel, &issuer, SOURCE, false).unwrap();
+    let watched = || kernel.shell_operations().get(&receipt.operation_id, context).unwrap().unwrap();
+    let pending = watched();
+    assert!(pending.completed_at.is_none() && pending.envelope.is_none());
+    let before = serde_json::to_value(pending).unwrap();
+    let command = if compound {
+        format!("kj context current; kj wait --operation '{}' --brief --timeout 1", receipt.operation_id)
+    } else {
+        format!("kj wait --operation '{}' --brief --timeout 8", receipt.operation_id)
+    };
+    let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
+        vec![StreamEvent::ToolUse { id: CALL.into(), name: "shell".into(), signature: None,
+            input: serde_json::json!({"command": command}) }, done("tool_use")],
+        text_reply("ack"),
+    ]).recording_sent_messages();
+    // Hold the first inference for the control, or the next inference for
+    // the standalone wait so it cannot settle the note before we see it.
+    let (mock, hold) = mock.holding_call(if compound { 0 } else { 1 });
+    kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));
+
+    let mut requested = kernel.turn_flows().subscribe("turn.requested");
+    let mut completed = kernel.turn_flows().subscribe("turn.completed");
+    let ledger = kernel.ledger_flows();
+    let subscribers = ledger.topic_subscribers("ledger.changed");
+    submit_text(&kernel, context, requester, "Watch the operation.").await;
+    let first = tokio::time::timeout(Duration::from_secs(5), requested.recv()).await.unwrap().unwrap();
+    let turn = first.payload.turn_id();
+    if compound {
+        tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.expect("first inference opens ingress");
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ledger.topic_subscribers("ledger.changed") <= subscribers {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the bound model shell enters its operation wait");
+    }
+    let note = submit_text(&kernel, context, requester, NOTE).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !kernel.turns().pending_inputs(context, turn).iter().any(|input| {
+            input.block == note && matches!(&input.wake, Wake::Submit { principal, .. } if *principal == requester)
+        }) {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the running turn accepts the submitted note");
+    hold.release.notify_one();
+    let last = tokio::time::timeout(Duration::from_secs(15), completed.recv()).await.unwrap().unwrap();
+    assert_eq!(last.payload.turn_id(), turn);
+    assert!(requested.try_recv().is_none(), "the note must not request another turn");
+
+    let output = kernel.blocks().block_snapshots(context).unwrap().into_iter().find(|block| {
+        block.kind == BlockKind::ToolResult && block.tool_use_id.as_deref() == Some(CALL)
+    }).expect("the wait result is retained");
+    let envelope = ShellEnvelope::from_tool_result(output.shell_envelope.as_deref().unwrap()).unwrap();
+    let requests = sent.lock().clone();
+    let after = serde_json::to_value(watched()).unwrap();
+    kernel.shutdown_runtime_worker().await.unwrap();
+
+    assert_eq!(envelope.exit_code, Some(0), "the bound wait must succeed: {envelope:?}");
+    let data = envelope.data.expect("structured bound wait result");
+    assert_eq!(data["id"], receipt.operation_id.as_str());
+    assert_eq!(data["status"], "running");
+    if compound {
+        assert_eq!(data["timed_out"], true, "a compound wait must keep waiting: {data}");
+        assert_ne!(data["resolved_by"], "input");
+    } else {
+        assert_eq!(data["resolved_by"], "input", "a submitted prompt must end the standalone bound wait: {data}");
+        assert_eq!(data["timed_out"], false);
+    }
+    assert_eq!(after, before, "the wait must not settle or change the operation");
+    assert_eq!(requests.len(), 2);
+    let step = &requests[1];
+    let (result_at, text, is_error) = step.iter().enumerate().find_map(|(i, message)| {
+        let crate::llm::MessageContent::Blocks(blocks) = &message.content else { return None };
+        blocks.iter().find_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, content, is_error } if tool_use_id == CALL => Some((i, content, is_error)),
+            _ => None,
+        })
+    }).expect("the next request carries the wait result");
+    assert!(!*is_error && !text.contains(NOTE) && !text.contains(SOURCE), "{text}");
+    let notes: Vec<_> = step.iter().enumerate().filter(|(_, m)| user_text(m) == Some(NOTE)).map(|(i, _)| i).collect();
+    assert!(matches!(notes.as_slice(), [note_at] if *note_at > result_at),
+        "the note must be delivered once, after the tool result: {step:?}");
+}
+
 // A PreCall ask stops dispatch before ShellServer can issue its own receipt.
 // Inspect the operation pair the model turn publishes while it holds the ask.
 async fn background_hook_receipt_mode(wake: Option<bool>) -> crate::runtime::completion_notice::WakeOnCompletion {

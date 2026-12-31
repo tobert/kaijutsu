@@ -1,14 +1,213 @@
 # kaijutsu-kaishd: bind a context to an execution environment
 
-**A context works in one place by default.** Give a context an enrolled
-`kaijutsu-kaishd` provider (`--execution '<label-or-fingerprint>' --workspace '<name>'`)
-and its `pwd`, reads, edits, searches, builds, and background operations run in
-that checkout with no SSH commands or local fallback on disconnect.
+`kj context create 'coder-sol' --workspace 'kaijutsu'` places a direct worker
+in a project. The project can name a checkout on an enrolled `kaijutsu-kaishd`
+provider. Files and workspace programs go to that provider. If it disconnects,
+they fail rather than switching to a local checkout.
 
 Status: built (`kaishd.capnp`, `crates/kaijutsu-kaishd/`,
 `crates/kaijutsu-confinement/`). Unbuilt: a caller for artifact staging,
 priority tiers, per-job sub-cgroups, and pluggable sandboxes
 ([issues.md](issues.md)).
+
+## Place a worker in a project
+
+From a supervisor with permission to place both workers:
+
+```sh
+kj workspace list
+kj workspace show 'kaijutsu'
+kj context create 'coder-sol' --workspace 'kaijutsu'
+kj context create 'reviewer' --workspace 'kaijutsu'
+kj context info 'coder-sol'
+```
+
+Use the label returned by `create` if the character's name was already taken.
+`show` reports **your** access and the provider status. `context info` reports
+**the worker's** access, the export profile and current directory. A provider
+can be `available` or `unavailable`. A `board_only` project has no provider,
+local directory or file tools. Its workers can use standalone `kj` commands.
+Project membership does not grant access to boards or conversations.
+
+At turn start, `<situation>` names the project, the worker's access and the
+provider status. An online provider supplies the absolute `cwd`. Offline, the
+prompt keeps only the last export-relative `rel_cwd`. It does not include
+project environment values. Revoking use removes the entry on the next turn.
+
+The two workers start in the same directory but keep separate working
+directories. A foreground `cd` in `shell` moves just that worker. Background
+commands and `shell_readonly` do not save directory changes. The starting
+directory is **not** an access boundary: the workers can see other paths on
+the same export. See [Mounts](#mounts).
+
+An `exec` profile does not give every member native execution. On that
+profile the shipped reviewer uses `read` for files and `shell` for standalone
+`kj` commands. A worker separately granted `shell_readonly` can use it for
+read-only kaish programs. Read `AGENTS.md` with the provider's file tool;
+create scripts run in the kernel and do not load a local copy. The installed
+commit guard refuses a commit it cannot inspect.
+
+### Configure the project as an operator
+
+This example assumes the characters already exist. The supervisor `lead`
+answers to a console played by `owner`. The connected provider `build/linux`
+exports `src` at `/work/src` with profile `exec`.
+
+```sh
+kj workspace exports
+kj workspace project 'kaijutsu' --execution 'build/linux' --export 'src' --dir 'kaijutsu' --env 'MODE=dev'
+kj workspace grant 'kaijutsu' --root 'owner' --use 'lead' --access 'member'
+kj workspace grant 'kaijutsu' --root 'owner' --use 'coder-sol' --access 'build'
+kj workspace grant 'kaijutsu' --root 'owner' --place 'lead' --worker 'coder-sol'
+kj workspace grant 'kaijutsu' --root 'owner' --use 'reviewer' --access 'read'
+kj workspace grant 'kaijutsu' --root 'owner' --place 'lead' --worker 'reviewer'
+```
+
+The kernel checks `/work/src/kaijutsu` on the provider at configuration and
+again at placement. It pins the provider fingerprint, export, generation,
+root and profile. A restart alone does not change the generation. A changed
+export needs a new generation and a new project definition and context;
+`kj workspace project` creates, never replaces. Omit the provider options to
+create a board-only project. Use `member` for its workers.
+
+A new project has no grants. The supervisor needs its own use grant and a
+placement grant for each worker. Each worker also needs a use grant in that
+lineage and a compatible loadout. Placement adds no capabilities. `--env`
+sets nonsecret defaults for new contexts. Context settings take precedence;
+`kj context info . --json` shows `env_sources`. Leave `HOME`, `SSH_AUTH_SOCK`
+and kernel invocation variables out of project settings.
+
+`kj workspace revoke 'kaijutsu' --root 'owner' --use 'coder-sol'` stops new
+file and workspace calls, including a build approved but not yet dispatched.
+It does not undo work already sent. A later grant does not revive the old
+admission. Revoke `--place 'lead' --worker 'coder-sol'` instead to stop only
+new placements by that supervisor.
+
+### Project or export?
+
+`kj context create 'coder-sol' --execution 'build/linux' --workspace 'src'`
+is the operator-only form. It selects the **export** at its root without
+joining a project, even if a project is also named `src`. With `--workspace`
+alone the name always selects a project. With neither flag the kernel does
+not select a provider. Legacy path groups and `kj workspace bind` stay local.
+
+## Guarded commits
+
+Use a writable `shell` on an `exec` export with Git enabled. Stage named
+paths, review the staged diff, then send the commit as its own foreground
+call. For example, send these as three separate calls:
+
+```sh
+git -C 'notes' add -- 'README.md'
+git -C 'notes' diff --cached
+git -C 'notes' commit -m 'Describe the setup' -m 'Checked the example against a fresh checkout.'
+```
+
+Use literal `-C` directories and one or more literal `-m` or `--message`
+arguments. `-C` does not change the context's directory. Do not supply stdin,
+redirects, wrappers, a pipeline, paths to commit, `-a`, `-F`, `--amend` or
+`--no-verify`. The guard covers commits visible in the kaish plan. It is not
+a sandbox for native programs, scripts, Git aliases or other Git operations.
+
+The provider uses an in-process writer, not host Git. It requires a normal
+or linked SHA-1 checkout. One writable mount must cover the working tree,
+its Git directory and the common Git directory. Mounting a linked checkout
+alone leaves its repository outside the mount.
+
+For both author and committer, the provider looks up `user.name` and
+`user.email` in this order:
+
+1. The provider account's `$XDG_CONFIG_HOME/git/config`, defaulting to
+   `~/.config/git/config`.
+2. The same account's `~/.gitconfig`.
+3. The repository's common `config`, shared by linked checkouts.
+
+The last value wins **for each field** of `user.name` and `user.email`. A
+repository can override just the email. An empty or invalid final value stops
+the commit. This precedence does not cover safety checks: every config source
+must pass them, so a local `commit.gpgSign = false` does not override account
+signing. The provider uses its own startup environment, not the requesting
+shell's `HOME` or `XDG_CONFIG_HOME`. The shell gets no new mount or access to
+these files. The provider rereads them at launch and before publishing the
+ref. A changed identity needs a new inspection.
+
+The account is the Unix user running `kaishd`, not necessarily the kernel or
+console owner. The shipped `contrib/kaijutsu-kaishd@.service` sets
+`ProtectHome=yes`, which can hide home files; verify the service account and
+which config files are visible in the service's environment. If a config file
+or its directory is absent, the writer uses the remaining sources, including
+the repository's `config`, but a permission error or unreadable config stops
+the commit even with a local identity. An unset or invalid `HOME` is refused.
+
+Only the identity goes to the writer. Account aliases, editors and credential
+helpers do not run. The provider refuses includes (including `includeIf`),
+active or uncertain commit signing, configured hooks, URL rewrites, account
+remotes and separate author or committer overrides, even with a complete local
+identity. Each config file must be a regular file of at most 256 KiB without
+symbolic links or extra hard links. System Git config is not read. Do not use
+this route if you rely on system settings for hooks, signing or rewrites.
+
+Active repository hooks, unsupported repository configuration, binary
+changes and unresolved conflicts stop inspection. So do split or
+sparse indexes, index extensions other than `TREE`, submodules in the tree,
+shallow or alternate object stores and hard-linked objects (common in local
+clones). Check `git status` for a merge, cherry-pick, revert, rebase or bisect
+in progress. Those operations also block a guarded commit. The kernel omits
+provider diagnostics from refusals to keep repository details private.
+
+The guard refuses incomplete input rather than scanning a prefix. Limits
+include 262,144 object-store paths, an 8 MiB index, 2 MiB of staged additions,
+64 KiB of message text and 64 KiB of remote metadata.
+
+An explicit `Deny` in gate policy stops the call before inspection. An `Allow`
+does not skip inspection. The provider sends the kernel staged additions, the
+normalized message, fetch and push destinations, and author and committer
+emails for private checks. A pre-call hook can still refuse **after** the
+kernel has read that evidence.
+
+An ask records the command and a review fingerprint, not the staged text or
+destination list. If the provider restarts or the binding, caller, working
+directory, environment, commit policy or commit changes, the review no longer
+applies. The writer verifies the candidate and compares the previous ref at
+publication. It does not lock out other writers changing the index,
+configuration or repository operation state.
+
+A nonzero exit does not prove that the branch stayed put. Read the receipt:
+the writer can report an error after the ref moved, or say it could not
+confirm the update. After an interruption or either error, check
+`git status` and `git log -1` before deciding what to do next. Even a
+rejected update can leave unreachable objects.
+
+### Private checks
+
+The provider rejects evidence containing its account's home path before
+sending it to the kernel. The kernel checks for its own home path and for
+credential patterns. On public repositories it also rejects non-example
+Tailscale hostnames. Customize the kernel's checks in
+`/config/kernel/commit-guard.kai`, outside the rc seed:
+
+```sh
+KJ_COMMIT_INTERNAL_REMOTES='^https://forge[.]example/team/'
+KJ_COMMIT_PRIVATE_PATTERNS='sample-private-marker'
+KJ_COMMIT_DENY_EMAILS='@private[.]example$'
+KJ_COMMIT_REQUIRE_ATTRIBUTION='true'
+```
+
+Each of the first three values takes up to 64 newline-separated,
+case-insensitive regular expressions. A repository is internal only when
+there is at least one destination and **every** fetch and push URL matches
+an internal pattern. Private patterns and denied author or committer emails
+apply to all other repositories. Required attribution applies everywhere:
+include a `Co-Authored-By:` or `Assisted-by:` trailer.
+
+The file is optional. Use only literal string assignments in at most 16 KiB
+of UTF-8. No script, substitution or environment expansion runs. A read or
+parse error stops the commit. The old `KJ_COMMIT_ATTRIBUTION_HINT` and
+`KJ_COMMIT_ALLOW_NO_VERIFY` settings are accepted but have no effect.
+
+Upgrade the kernel and provider before updating the S46 hook body. An older
+provider cannot inspect the commit. An older hook can still refuse the call,
+and the new hook refuses calls if the kernel does not supply a plan.
 
 ## Ownership and binding
 
@@ -39,7 +238,8 @@ may open no other subsystem:
 - **Capabilities:** `KaishdHost.register` (one-shot latch) returns
   `KaishdSession`; daemon exposes `KaishdProvider` (`ping`, `runKaish`,
   `queryStatus`, `cancel`, `awaitOp`, `fileRead`, `fileEdit`, `fileWrite`,
-  `readArtifact`). Both ends enforce explicit `ReaderOptions` and byte caps.
+  `readArtifact`, `inspectCommit`, `runGuardedCommit`). Both ends enforce
+  explicit `ReaderOptions` and byte caps.
   `readArtifact` with `Registry::stage_remote_artifact` pulls build and render
   outputs into the kernel CAS in bounded chunks (256 KiB per chunk, 16 MiB
   total) without giving `kaijutsu-kaishd` filesystem access to the kernel's
@@ -47,7 +247,8 @@ may open no other subsystem:
 - **Profiles:** `Profile::ReadOnly` runs embedded `kaish-kernel` with
   `ExternalExec::Deny` (plus read-only `kaish-tools-git` unless `--deny-git`),
   requiring no `Capability::Exec`. `Profile::Exec` enables `ExternalExec::Allow`
-  and requires operator-configured confinement plus `Capability::Exec`. Both
+  for writable shell requests with operator-configured confinement and
+  `Capability::Exec`. A read-only request still denies native programs. Both
   disable in-place POSIX `exec` (`with_allow_in_place_exec(false)`).
 - **Boot & connection identity:** Each daemon process mints a random `boot_id`
   and increments `conn_seq` per dial; each connection gets a server `attach_id`

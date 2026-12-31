@@ -67,6 +67,10 @@ column rename are unbuilt (`docs/issues.md`).
 
 ## Working directory
 
+`kj context create 'coder-sol' --workspace 'kaijutsu'` starts a worker in an
+approved project. For project grants, provider status, and the operator-only
+export form, see [kaishd, “Place a worker in a project”](kaishd.md#place-a-worker-in-a-project).
+
 A shell `cd` changes the context's working directory. The kernel reads the saved
 directory once at the start of each model tool batch; call `cd` in a separate
 batch before using relative paths in that directory.
@@ -161,6 +165,16 @@ kj wait --from '<character>' --timeout 4m
   `rc.toml` `[supervise] spawnable = true` directories (or `actor`). `--if-idle`
   skips busy targets. `ping` sends an opaque wake notice; consoles and
   `--no-pings` refuse it.
+- **A prompt during `kj wait`:** In a model's writable foreground `shell`,
+  a standalone wait for a context, operation, ask or job can end early when
+  the caller's turn accepts a prompt. The report says `running` and
+  `resolved_by: input`. The work continues. Wait on the same target again
+  for its result. A context wait returns no tail and keeps the `--since`
+  cursor. On the caller's own context, an immediate poll (`--timeout 0`)
+  or a pending ask still reports its usual status but also omits the tail
+  while a prompt is pending. The model gets the prompt after the tool
+  results, once the other calls in that round finish. Editing a draft does
+  not end a wait. Timers, `--on`, `--from` and `--topic` are unchanged.
 - **Selected work (`--on`):** `@actors` / `@actors:attention` reports direct
   workers' pending asks, pauses, refusal holds, and abnormal stops. `@replies`
   reports delivered tracked assignment replies (at most 64 per batch) for an

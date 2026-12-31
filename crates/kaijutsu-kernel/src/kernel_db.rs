@@ -103,6 +103,7 @@ pub use hooks::{HookRow, HookScriptRow};
 pub use client_state::DirtyFileBuffer;
 pub use well_known::WellKnownRole;
 pub use workspaces::{WorkspaceRow, WorkspacePathRow};
+pub(crate) use workspaces::{PinnedProjectExport, ProjectAccess, ProjectAction, ProjectSelector, ResolvedProject, VisibleWorkspace};
 pub use side_calls::{NewSideCall, SideCallGroup, SideCost};
 pub use usage::{ContextUsageRow, TurnStart, RawUsage, TurnRow, TurnTotals, context_used_pct};
 pub use context_env::{ContextShellRow, ContextEnvRow};
@@ -345,7 +346,7 @@ fn read_preset_id(row: &rusqlite::Row<'_>, idx: usize) -> SqliteResult<PresetId>
     })
 }
 
-fn read_edge_id(row: &rusqlite::Row<'_>, idx: usize) -> SqliteResult<uuid::Uuid> {
+fn read_uuid(row: &rusqlite::Row<'_>, idx: usize) -> SqliteResult<uuid::Uuid> {
     let bytes: Vec<u8> = row.get(idx)?;
     if bytes.len() == 16 {
         let mut arr = [0u8; 16];
@@ -1054,7 +1055,7 @@ fn row_to_context_row(row: &rusqlite::Row<'_>) -> SqliteResult<ContextRow> {
 
 fn row_to_edge_row(row: &rusqlite::Row<'_>) -> SqliteResult<ContextEdgeRow> {
     Ok(ContextEdgeRow {
-        edge_id: read_edge_id(row, 0)?,
+        edge_id: read_uuid(row, 0)?,
         source_id: read_context_id(row, 1)?,
         target_id: read_context_id(row, 2)?,
         metadata: row.get(3)?,

@@ -108,6 +108,7 @@ impl ContextAdmission {
         if row.is_archived() {
             return Err(format!("context {context} is archived; restore it with `kj context promote '{context}'` before starting new work"));
         }
+        db.require_project_ready(context).map_err(|e| e.to_string())?;
         enroll_admission(context)?;
         Ok(Self { context })
     }
