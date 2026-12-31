@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use kaijutsu_audio_runtime::{Engine, Options};
-use kaijutsu_client::{ConnectionStatus, KeySource, PeerConfig, SshConfig, spawn_audio_actor};
+use kaijutsu_client::{AudioNodeInvocation, ConnectionStatus, KeySource, PeerConfig, SshConfig, spawn_audio_actor};
 use kaijutsu_types::ContextId;
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
@@ -46,18 +46,18 @@ struct Cli {
     /// in place of audio.toml's `pcm.output.prefer`.
     #[arg(long, value_name = "PATTERN")]
     output: Option<String>,
-    /// Capture the inputs matching PATTERN, in place of audio.toml's
-    /// `pcm.inputs.include`. Repeatable. Each input retains at most 60 s /
-    /// 16 MiB in daemon RAM; nothing leaves the node except a window an
-    /// explicit `kj audio keep` asks for (no automatic uploads or disk
-    /// recording).
+    /// Capture inputs matching PATTERN instead of audio.toml's
+    /// `pcm.inputs.include`. Repeatable. In-RAM history follows the
+    /// `[retention]` policy. `kj audio keep` selects up to 60 s; each keep or
+    /// snapshot part is capped at 16 MiB. This option does not automatically
+    /// transfer captured audio to the kernel or record it to disk.
     #[arg(long = "music-input", value_name = "PATTERN", conflicts_with = "no_music_input")]
     music_input: Vec<String>,
     /// Capture no PCM input, whatever audio.toml says.
     #[arg(long)]
     no_music_input: bool,
-    /// Refuse `kj audio keep` of PCM sources on this node; MIDI keeps and
-    /// in-RAM capture continue.
+    /// Refuse PCM keeps on this node, including PCM parts of `kj audio snapshot`.
+    /// MIDI keeps and in-RAM PCM capture continue.
     #[arg(long)]
     hold_pcm_keep: bool,
     /// Never open devices matching PATTERN, for input or output, in addition
@@ -154,57 +154,90 @@ async fn run(cli: Cli) -> Result<()> {
 
     // The kernel admits this node only when the key we authenticated with is
     // bound to the character named exactly `node`. A refusal ends the daemon.
-    let (peer_tx, peer_rx) = std::sync::mpsc::channel();
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(8);
     actor.attach_audio_node(PeerConfig { nick: node.clone(), instance: instance.clone() }, peer_tx)
         .await.with_context(|| format!("register audio node '{node}' (the SSH key must be bound to the character '{node}')"))?;
     // Taken before `actor` moves into the engine; `status` reports what the
     // pinger has learned about the kernel's clock.
     let clock = actor.clock_handle();
     let mut engine = Engine::start(actor, ssh.clone(), context, options.clone()).map_err(anyhow::Error::msg)?;
-    let mut capture = kaijutsu_audio_runtime::CaptureControl::new(&engine, ssh.clone(), node, instance);
+    let mut capture = kaijutsu_audio_runtime::CaptureControl::new(&engine, node, instance);
     if cli.hold_pcm_keep { capture = capture.hold_pcm_keep(); }
     tracing::info!(host = ssh.host, port = ssh.port, ?context, ?options, "audio node running; kernel drives playback");
-    let mut health = tokio::time::interval(Duration::from_millis(100));
-    let stopped = shutdown_signal();
-    tokio::pin!(stopped);
-    loop {
-        tokio::select! {
-            result = &mut stopped => { result?; break; }
-            _ = health.tick() => {
-                if engine.is_finished() {
-                    engine.shutdown().map_err(anyhow::Error::msg)?;
-                    bail!("audio runtime stopped unexpectedly");
-                }
-                while let Ok(request) = peer_rx.try_recv() {
-                    let result = if request.action == "status" {
-                        serde_json::to_vec(&serde_json::json!({
-                            "audio": options.audio, "midi": options.midi,
-                            "output": options.output, "context": context.map(|id| id.to_string()),
-                            "music_inputs": options.music_inputs,
-                            "music_input_enabled": options.pcm_inputs,
-                            "exclude": options.exclude,
-                            "pcm_keep": !cli.hold_pcm_keep,
-                            "rt_priority_requested": options.rt_priority,
-                            "clock": clock.snapshot(),
-                        })).map_err(|e| e.to_string())
-                    } else {
-                        let capture = capture.clone();
-                        tokio::task::spawn_local(async move {
-                            let result = capture.handle(&request.action, &request.params).await;
-                            let _ = request.reply.send(result);
-                        });
-                        continue;
-                    };
-                    let _ = request.reply.send(result);
-                }
-                while engine.pulses.try_recv().is_ok() {}
+    let health = tokio::time::interval(Duration::from_millis(100));
+    let capture_control = &capture;
+    let options = &options;
+    let clock = &clock;
+    let hold_pcm_keep = cli.hold_pcm_keep;
+    run_control_loop(
+        &mut engine,
+        &mut peer_rx,
+        health,
+        shutdown_signal(),
+        |engine| {
+            if engine.is_finished() {
+                engine.shutdown().map_err(anyhow::Error::msg)?;
+                bail!("audio runtime stopped unexpectedly");
             }
-        }
-    }
+            Ok(())
+        },
+        |request| async move {
+            let result = if request.action == "status" {
+                serde_json::to_vec(&serde_json::json!({
+                    "audio": options.audio, "midi": options.midi,
+                    "output": options.output, "context": context.map(|id| id.to_string()),
+                    "music_inputs": options.music_inputs,
+                    "music_input_enabled": options.pcm_inputs,
+                    "exclude": options.exclude,
+                    "pcm_keep": !hold_pcm_keep,
+                    "rt_priority_requested": options.rt_priority,
+                    "clock": clock.snapshot(),
+                })).map_err(|e| e.to_string())
+            } else {
+                capture_control.handle(&request.action, &request.params).await
+            };
+            let _ = request.reply.send(result);
+        },
+        |engine| while engine.pulses.try_recv().is_ok() {},
+    ).await?;
     capture.shutdown();
     engine.shutdown().map_err(anyhow::Error::msg)?;
     tracing::info!("audio node stopped");
     Ok(())
+}
+
+async fn run_control_loop<S, F: std::future::Future<Output = ()>>(
+    state: &mut S,
+    peer_rx: &mut tokio::sync::mpsc::Receiver<AudioNodeInvocation>,
+    mut health: tokio::time::Interval,
+    stopped: impl std::future::Future<Output = std::io::Result<()>>,
+    mut check_health: impl FnMut(&mut S) -> Result<()>,
+    mut dispatch: impl FnMut(AudioNodeInvocation) -> F,
+    mut drain_pulses: impl FnMut(&mut S),
+) -> Result<()> {
+    // Keep one ordered handler alive across health ticks without spawning it.
+    let in_flight: Option<F> = None;
+    tokio::pin!(stopped, in_flight);
+    let mut mailbox_open = true;
+    loop {
+        let dispatching = in_flight.is_some();
+        tokio::select! {
+            result = &mut stopped => return result.map_err(Into::into),
+            _ = health.tick() => {
+                check_health(state)?;
+                drain_pulses(state);
+            }
+            request = peer_rx.recv(), if mailbox_open && !dispatching => {
+                match request {
+                    Some(request) => in_flight.set(Some(dispatch(request))),
+                    None => mailbox_open = false,
+                }
+            }
+            () = async { in_flight.as_mut().as_pin_mut().expect("in-flight handler").await }, if dispatching => {
+                in_flight.set(None);
+            }
+        }
+    }
 }
 
 async fn shutdown_signal() -> std::io::Result<()> {
@@ -223,6 +256,120 @@ async fn shutdown_signal() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn control_dispatch_delays<const N: usize>() -> [Duration; N] {
+        use tokio::{sync::oneshot, time::Instant};
+
+        let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(1);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let health = tokio::time::interval(Duration::from_millis(100));
+        let mut state = ();
+        let exercise = async move {
+            let mut delays = [Duration::ZERO; N];
+            for (index, delay) in delays.iter_mut().enumerate() {
+                let (reply, response) = oneshot::channel();
+                let sent = Instant::now();
+                peer_tx.try_send(AudioNodeInvocation {
+                    action: "inventory".into(),
+                    params: index.to_le_bytes().to_vec(),
+                    reply,
+                }).ok().expect("control mailbox accepts request");
+                let bytes = tokio::time::timeout(Duration::from_secs(1), response)
+                    .await.expect("daemon control loop answers request")
+                    .expect("daemon sends its reply").expect("fixture succeeds");
+                *delay = sent.elapsed();
+                assert_eq!(bytes.as_slice(), &index.to_le_bytes());
+            }
+            stop_tx.send(()).expect("control loop waits for shutdown");
+            delays
+        };
+        let control = run_control_loop(
+            &mut state,
+            &mut peer_rx,
+            health,
+            async { stop_rx.await.expect("fixture signals shutdown"); Ok(()) },
+            |_| Ok(()),
+            |request| async move {
+                assert_eq!(request.action, "inventory");
+                request.reply.send(Ok(request.params)).expect("fixture waits for reply");
+            },
+            |_| {},
+        );
+        // Queue the first request before the control loop polls the initial health tick.
+        let (delays, result) = tokio::join!(biased; exercise, control);
+        result.expect("control loop shuts down");
+        delays
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_dispatches_on_initial_health_tick() {
+        let [first] = control_dispatch_delays().await;
+        assert!(first < Duration::from_millis(100), "initial request waited {first:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_request_dispatches_without_next_health_tick() {
+        let [_, second] = control_dispatch_delays().await;
+        assert_eq!(second, Duration::ZERO, "second request should not wait for a health tick");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_request_keeps_health_and_shutdown_live_without_draining_mailbox() {
+        use tokio::sync::{Notify, mpsc, oneshot};
+
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let (start_tx, mut start_rx) = mpsc::channel(2);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let release = &Notify::new();
+        let health_ran = &Notify::new();
+        let start_tx = &start_tx;
+        let mut checks = 0;
+        let control = run_control_loop(
+            &mut checks,
+            &mut peer_rx,
+            tokio::time::interval(Duration::from_millis(100)),
+            async { stop_rx.await.expect("fixture signals shutdown"); Ok(()) },
+            |checks| {
+                *checks += 1;
+                if *checks == 2 { health_ran.notify_one(); }
+                Ok(())
+            },
+            |request| async move {
+                start_tx.try_send(request.params[0]).expect("record handler start");
+                release.notified().await;
+                let _ = request.reply.send(Ok(request.params));
+            },
+            |_| {},
+        );
+        let exercise = async {
+            let enqueue = |id| {
+                let (reply, response) = oneshot::channel();
+                let queued = peer_tx.try_send(AudioNodeInvocation {
+                    action: "inventory".into(), params: vec![id], reply,
+                });
+                (queued, response)
+            };
+            let (queued, first) = enqueue(1);
+            assert!(queued.is_ok());
+            assert_eq!(start_rx.recv().await, Some(1));
+            let (queued, second) = enqueue(2);
+            assert!(queued.is_ok());
+            health_ran.notified().await;
+            assert!(matches!(enqueue(3).0, Err(mpsc::error::TrySendError::Full(_))));
+            assert!(matches!(start_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+            release.notify_one();
+            assert_eq!(first.await.unwrap().unwrap(), vec![1]);
+            assert_eq!(start_rx.recv().await, Some(2));
+            stop_tx.send(()).expect("control loop waits for shutdown");
+            assert!(second.await.is_err(), "shutdown drops the pending handler");
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(exercise, control)
+        }).await.expect("control loop progresses while a handler waits");
+        result.expect("control loop shuts down");
+    }
+
     #[test]
     fn disabled_devices_cannot_have_dependent_options() {
         assert!(Cli::try_parse_from(["kaijutsu-audiod", "--no-audio", "--output", "speakers"]).is_err());

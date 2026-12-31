@@ -2,6 +2,7 @@
 //! `audio` role. The server grants that role no other RPC subsystem, and
 //! grants this one to no other role.
 
+use kaijutsu_cas::ContentHash;
 use kaijutsu_types::{BlockId, ContextId, KernelId};
 use kaijutsu_wire::parse_block_id;
 use tokio_util::compat::TokioAsyncReadCompatExt;
@@ -56,6 +57,55 @@ impl AudioClient {
     }
 }
 
+/// Largest range accepted by `AudioCasReader.read` over the wire.
+pub const MAX_AUDIO_CAS_CHUNK_BYTES: u32 = 256 * 1024;
+
+/// Classify a lost audio RPC connection without treating a refusal or an
+/// unimplemented method as retryable.
+pub fn is_audio_rpc_disconnected(error: &RpcError) -> bool {
+    match error {
+        RpcError::Capnp(error) => error.kind == capnp::ErrorKind::Disconnected,
+        RpcError::NotConnected | RpcError::CapabilityLost => true,
+        _ => false,
+    }
+}
+
+/// A reader for one admitted object on the owning `AudioClient` connection.
+/// Like `AudioHandle`, keep it on the client's `LocalSet`.
+pub struct AudioCasReader {
+    reader: crate::audio_capnp::audio_cas_reader::Client,
+    hash: ContentHash,
+    size: u64,
+}
+
+impl AudioCasReader {
+    pub fn len(&self) -> u64 { self.size }
+
+    pub fn is_empty(&self) -> bool { self.size == 0 }
+
+    /// Read exactly `len` bytes. A read cannot go past the size reported by
+    /// `open_cas`; an empty object needs no range request.
+    pub async fn read(&self, offset: u64, len: u32) -> Result<Vec<u8>, RpcError> {
+        let mut req = self.reader.read_request();
+        let mut params = req.get();
+        params.set_offset(offset);
+        params.set_length(len);
+        set_trace(params.init_trace());
+        let response = req.send().promise.await?;
+        let out = response.get()?;
+        if let Some(kind) = kaijutsu_wire::parse_vfs_error_kind(out.get_error()?) {
+            return Err(RpcError::Vfs { kind, path: self.hash.to_string() });
+        }
+        let bytes = out.get_data()?;
+        if bytes.len() != len as usize || !(1..=MAX_AUDIO_CAS_CHUNK_BYTES).contains(&len)
+            || offset.checked_add(u64::from(len)).is_none_or(|end| end > self.size)
+        {
+            return Err(RpcError::ServerError("invalid audio CAS range reply".into()));
+        }
+        Ok(bytes.to_vec())
+    }
+}
+
 /// The bound `Audio` capability.
 #[derive(Clone)]
 pub struct AudioHandle {
@@ -83,6 +133,21 @@ impl AudioHandle {
         set_trace(request.get().init_trace());
         let response = request.send().promise.await?;
         response.get()?.get_tracks()?.iter().map(|t| parse_track_info(&t)).collect()
+    }
+
+    /// Open exactly one CAS object as this authenticated rig. There is no
+    /// fallback to a different subsystem when the server lacks `openCas`.
+    pub async fn open_cas(&self, hash: &ContentHash) -> Result<AudioCasReader, RpcError> {
+        let mut req = self.audio.open_cas_request();
+        let mut params = req.get();
+        params.set_hash(hash.as_str());
+        set_trace(params.init_trace());
+        let response = req.send().promise.await?;
+        let out = response.get()?;
+        if let Some(kind) = kaijutsu_wire::parse_vfs_error_kind(out.get_error()?) {
+            return Err(RpcError::Vfs { kind, path: hash.to_string() });
+        }
+        Ok(AudioCasReader { reader: out.get_reader()?, hash: hash.clone(), size: out.get_size() })
     }
 
     /// Read one audio-allowed config or CAS file (`Audio.readAudioConfig`).
@@ -134,13 +199,12 @@ impl AudioHandle {
     }
 
     /// Register as the audio daemon for node `config.nick`, serving the
-    /// kernel's requests on `audio_tx`. Use `std::sync::mpsc` so the receiver
-    /// can be polled from any executor.
+    /// kernel's requests on the bounded `audio_tx` channel.
     #[tracing::instrument(skip(self, config, audio_tx), name = "audio_handle.attach_audio_node")]
     pub async fn attach_audio_node(
         &self,
         config: &crate::actor::PeerConfig,
-        audio_tx: std::sync::mpsc::Sender<crate::actor::AudioNodeInvocation>,
+        audio_tx: tokio::sync::mpsc::Sender<crate::actor::AudioNodeInvocation>,
     ) -> Result<crate::actor::PeerAttachResult, RpcError> {
         let commands_client: crate::audio_capnp::audio_node_commands::Client =
             capnp_rpc::new_client(AudioNodeCommandsImpl { tx: audio_tx });
@@ -263,9 +327,9 @@ impl AudioHandle {
 }
 
 /// Client-side `AudioNodeCommands` Cap'n Proto server (`!Send`, runs in `spawn_local`).
-/// Forwards the kernel's requests via `std::sync::mpsc` so any executor can process them.
+/// Forwards the kernel's requests without parking this RPC task on a full queue.
 struct AudioNodeCommandsImpl {
-    tx: std::sync::mpsc::Sender<crate::actor::AudioNodeInvocation>,
+    tx: tokio::sync::mpsc::Sender<crate::actor::AudioNodeInvocation>,
 }
 
 impl crate::audio_capnp::audio_node_commands::Server for AudioNodeCommandsImpl {
@@ -280,6 +344,7 @@ impl crate::audio_capnp::audio_node_commands::Server for AudioNodeCommandsImpl {
             .to_str()
             .unwrap_or_default()
             .to_string();
+        let keep_read = action == "keep_read";
         let request_params = params.get()?.get_params()?.to_vec();
 
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -289,10 +354,11 @@ impl crate::audio_capnp::audio_node_commands::Server for AudioNodeCommandsImpl {
             reply: reply_tx,
         };
 
-        // std::sync::mpsc::Sender::send is non-blocking and works from any executor
-        self.tx
-            .send(invocation)
-            .map_err(|_| capnp::Error::failed("audio node handler disconnected".into()))?;
+        use tokio::sync::mpsc::error::TrySendError;
+        self.tx.try_send(invocation).map_err(|error| match error {
+            TrySendError::Full(_) => capnp::Error::failed("audio node handler queue is full".into()),
+            TrySendError::Closed(_) => capnp::Error::failed("audio node handler disconnected".into()),
+        })?;
 
         // Bounded wait: a stalled handler must not hang the kernel's request.
         let response = tokio::time::timeout(
@@ -309,6 +375,9 @@ impl crate::audio_capnp::audio_node_commands::Server for AudioNodeCommandsImpl {
         .map_err(|_| capnp::Error::failed("audio node handler dropped reply".into()))?;
 
         match response {
+            Ok(data) if keep_read && data.len() > 256 * 1024 => {
+                Err(capnp::Error::failed("audio keep_read reply exceeds 256 KiB".into()))
+            }
             Ok(data) => {
                 results.get().set_result(&data);
                 Ok(())

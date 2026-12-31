@@ -305,7 +305,7 @@ enum Registration {
     /// Roster presence.
     Peer(PeerConfig),
     /// An audio node, whose kernel requests arrive on the channel.
-    AudioNode(PeerConfig, std::sync::mpsc::Sender<AudioNodeInvocation>),
+    AudioNode(PeerConfig, mpsc::Sender<AudioNodeInvocation>),
 }
 
 impl Registration {
@@ -1492,7 +1492,7 @@ impl AudioActorHandle {
     pub async fn attach_audio_node(
         &self,
         config: PeerConfig,
-        requests: std::sync::mpsc::Sender<AudioNodeInvocation>,
+        requests: mpsc::Sender<AudioNodeInvocation>,
     ) -> Result<PeerAttachResult, CallError> {
         self.0
             .send(|reply| RpcCommand::Attach {
@@ -4539,7 +4539,7 @@ mod tests {
     #[test]
     fn reconnect_state_survives_a_full_close_cooldown_cycle() {
         let mut actor = test_actor();
-        let (peer_tx, _peer_rx) = std::sync::mpsc::channel();
+        let (peer_tx, _peer_rx) = mpsc::channel(1);
         actor.peer_registration = Some(Registration::AudioNode(
             PeerConfig {
                 nick: "ann".into(),
@@ -4583,7 +4583,7 @@ mod tests {
         // another reconnect.
         assert!(actor.peer_registration_for_handshake().is_none());
 
-        let (peer_tx, peer_rx) = std::sync::mpsc::channel();
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
         let (reply_tx, reply_rx) = oneshot::channel();
         actor.reject_not_ready(RpcCommand::Attach {
             registration: Registration::AudioNode(PeerConfig {
@@ -4608,13 +4608,13 @@ mod tests {
 
         let (invocation_reply, _invocation_result) = oneshot::channel();
         replay_tx
-            .send(AudioNodeInvocation {
+            .try_send(AudioNodeInvocation {
                 action: "ping".into(),
                 params: vec![],
                 reply: invocation_reply,
             })
-            .expect("replay must retain the original invocation receiver");
-        assert_eq!(peer_rx.recv().unwrap().action, "ping");
+            .ok().expect("replay must retain the original invocation receiver");
+        assert_eq!(peer_rx.try_recv().unwrap().action, "ping");
     }
 
     #[test]
@@ -4625,7 +4625,7 @@ mod tests {
             until: Instant::now(),
             last_error: "kernel restarting".into(),
         };
-        let (peer_tx, _peer_rx) = std::sync::mpsc::channel();
+        let (peer_tx, _peer_rx) = mpsc::channel(1);
         let (reply_tx, reply_rx) = oneshot::channel();
         actor.reject_not_ready(RpcCommand::Attach {
             registration: Registration::AudioNode(PeerConfig {
@@ -4684,7 +4684,7 @@ mod tests {
         actor.peer_attach_pending = true;
         assert!(!actor.audio_attach_is_pending());
 
-        actor.peer_registration = Some(Registration::AudioNode(config, std::sync::mpsc::channel().0));
+        actor.peer_registration = Some(Registration::AudioNode(config, mpsc::channel(1).0));
         assert!(actor.audio_attach_is_pending());
         assert!(actor.peer_registration_for_handshake().is_some());
         assert!(!actor.audio_attach_is_pending(), "one declaration attaches once");
@@ -4696,7 +4696,7 @@ mod tests {
         actor.state = ActorState::Terminal {
             reason: "authentication rejected".into(),
         };
-        let (peer_tx, _peer_rx) = std::sync::mpsc::channel();
+        let (peer_tx, _peer_rx) = mpsc::channel(1);
         let (reply_tx, reply_rx) = oneshot::channel();
         actor.reject_terminal(RpcCommand::Attach {
             registration: Registration::AudioNode(PeerConfig {
@@ -4745,7 +4745,7 @@ mod tests {
         // 3. A caller's command against that Terminal actor gets
         //    PermanentlyFailed with that reason — not NotReady/Cooldown,
         //    which a caller might reasonably wait out.
-        let (peer_tx, _peer_rx) = std::sync::mpsc::channel();
+        let (peer_tx, _peer_rx) = mpsc::channel(1);
         let (reply_tx, reply_rx) = oneshot::channel();
         actor.reject_terminal(RpcCommand::Attach {
             registration: Registration::AudioNode(PeerConfig {

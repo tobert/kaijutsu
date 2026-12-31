@@ -122,7 +122,7 @@ Keep model placement independent of this work ([time.md](time.md), [audio-io.md]
 2. **Controlled multi-speed proof (done):** `crates/kaijutsu-server/tests/timeline_commitment_wire.rs`.
 3. **Execution alignment:** Keep slow prep outside timeline locks; bounded admission, cancellation, and small synchronous commit.
 4. **Feedback & cost estimates:** `kj transport work --track` reports dispositions and per-resolver 32-sample history; CAS prep still uses a fixed 20 ms guess and a process-wide limit of 4 (uninterruptible reads hold slots).
-5. **Real producer & extraction:** Run scenario with real producer + CAS/SFTP + `audiod`; decide `kj audio beats` home.
+5. **Real producer & extraction:** Run scenario with real producer + bounded CAS (`Audio.openCas` + pull-v1) + `audiod`; decide `kj audio beats` home. Still open pending hardware proof.
 
 Open timing, audio, MIDI, ABC, and musician items:
 - **Timing & tracks:** cold restart rewinding playing track playhead; `work` records need context-level attribution; structure tracks (bars/meter/form/tempo); feedback delivery persistence across restart.

@@ -1,31 +1,39 @@
-//! Bounded RAM reservations and asynchronous export for requested MIDI windows.
+//! Bounded RAM reservations and pull transfer for retained MIDI and PCM windows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use kaijutsu_cas::ContentHash;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
 use uuid::Uuid;
+
+use crate::capture_export::{MAX_ARTIFACT_BYTES as MAX_TAKE_BYTES, PreparedCapture};
 
 /// Takes held in RAM at once. A snapshot asks for every part together so
 /// each source is cut before its history moves on: 5 min of one 48 kHz
 /// stereo input is about 8 parts of up to 16 MiB, plus one per MIDI source.
 const MAX_TAKES: usize = 48;
 const MAX_RECORDS: usize = 128;
-const MAX_TAKE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FUTURE_HEAD: Duration = Duration::from_millis(50);
 /// RAM held by protected takes. Each reserves a whole artifact until it is
 /// encoded, so this bounds the copy a snapshot makes of the history.
 const MAX_POOL_BYTES: usize = 512 * 1024 * 1024;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+enum KeepTransfer {
+    #[serde(rename = "pull-v1")]
+    PullV1,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct KeepRequest {
+    transfer: KeepTransfer,
     pub id: Uuid,
+    pub attempt: Uuid,
     pub source: String,
     pub generation: Uuid,
     pub seconds: u32,
-    pub upload_path: String,
     /// An absolute window on the kernel clock, so a snapshot takes the same
     /// moment from every source. Absent: the `seconds` before the head.
     #[serde(default)]
@@ -41,7 +49,7 @@ pub(crate) struct KeepWindow {
 }
 
 /// A read-only look at retained MIDI, in kernel epoch nanoseconds. Unlike a
-/// keep it reserves no take RAM and uploads nothing.
+/// keep it reserves no take RAM and returns its result inline.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MidiWindowRequest {
@@ -76,63 +84,153 @@ fn local_instant(captured_at: std::time::Instant, kernel_now_ns: u64, epoch_ns: 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TakeState { Preparing, Ready, Failed, Cancelling, Cancelled, Released }
+
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct TakeStatus {
-    pub id: Uuid,
-    pub state: &'static str,
-    pub bytes: usize,
-    pub hash: Option<String>,
-    pub error: Option<String>,
-    pub protection: &'static str,
-    pub upload_path: String,
-    pub mime: &'static str,
+struct TakeStatus {
+    transfer: KeepTransfer,
+    id: Uuid,
+    attempt: Uuid,
+    state: TakeState,
+    bytes: usize,
+    hash: Option<ContentHash>,
+    error: Option<String>,
+    protection: &'static str,
+    mime: &'static str,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepId { id: Uuid }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepRead { id: Uuid, attempt: Uuid, hash: ContentHash, offset: usize, length: usize }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepRelease { id: Uuid, attempt: Uuid, hash: ContentHash }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepRetry { id: Uuid, previous_attempt: Uuid, attempt: Uuid }
 
 struct Take {
     request: KeepRequest,
     status: TakeStatus,
-    payload: Option<Arc<[u8]>>,
+    payload: Option<PreparedCapture>,
     charge: usize,
-    cancel: watch::Sender<bool>,
+    previous_attempt: Option<Uuid>,
+}
+
+impl Take {
+    fn discard(&mut self) {
+        self.payload = None;
+        self.charge = 0;
+        self.status.protection = "none";
+    }
+
+    fn cancelled(&mut self) {
+        self.discard();
+        self.status.state = TakeState::Cancelled;
+        self.status.bytes = 0;
+        self.status.hash = None;
+        self.status.error = None;
+    }
+
+    fn cancel(&mut self) {
+        match self.status.state {
+            TakeState::Preparing | TakeState::Cancelling => self.status.state = TakeState::Cancelling,
+            TakeState::Released => {} // CAS already accepted this take; preserve release replay.
+            _ => self.cancelled(),
+        }
+    }
+
+    fn finish(&mut self, result: Result<PreparedCapture, String>) {
+        if self.status.state == TakeState::Cancelling {
+            drop(result);
+            self.cancelled();
+            return;
+        }
+        debug_assert_eq!(self.status.state, TakeState::Preparing);
+        match result {
+            Ok(payload) => {
+                self.status.bytes = payload.len();
+                self.status.hash = Some(payload.hash.clone());
+                self.charge = payload.len();
+                self.payload = Some(payload);
+                self.status.state = TakeState::Ready;
+            }
+            Err(error) => {
+                self.discard();
+                self.status.state = TakeState::Failed;
+                self.status.error = Some(error);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
-struct Pool { takes: BTreeMap<Uuid, Take> }
+struct Pool {
+    takes: BTreeMap<Uuid, Take>,
+    // Cancel can arrive before the original keep. Remember those ids under
+    // the same record cap and never evict charged work to make room.
+    unknown_cancels: VecDeque<Uuid>,
+    shutting_down: bool,
+}
 
 impl Pool {
+    fn make_room(&mut self) -> Result<(), String> {
+        if self.takes.len() + self.unknown_cancels.len() < MAX_RECORDS { return Ok(()); }
+        if self.unknown_cancels.pop_front().is_some() { return Ok(()); }
+        let old = self.takes.iter().find(|(_, take)| take.charge == 0).map(|(id, _)| *id)
+            .ok_or("take status capacity exhausted")?;
+        self.takes.remove(&old);
+        Ok(())
+    }
+
     fn reserve(&mut self, request: KeepRequest) -> Result<bool, String> {
+        if self.shutting_down { return Err("capture is shutting down".into()); }
         if let Some(take) = self.takes.get(&request.id) {
             if take.request != request { return Err("keep id already belongs to a different request".into()); }
             return Ok(false);
         }
+        if self.unknown_cancels.contains(&request.id) { return Err("keep was already cancelled".into()); }
         let active = self.takes.values().filter(|take| take.charge > 0).count();
         let bytes: usize = self.takes.values().map(|take| take.charge).sum();
         if active >= MAX_TAKES || bytes > MAX_POOL_BYTES - MAX_TAKE_BYTES {
             return Err("RAM take budget exhausted; release or cancel an existing take".into());
         }
-        if self.takes.len() >= MAX_RECORDS {
-            let old = self.takes.iter().find(|(_, take)| take.charge == 0).map(|(id, _)| *id)
-                .ok_or("take status capacity exhausted")?;
-            self.takes.remove(&old);
-        }
-        let (cancel, _) = watch::channel(false);
+        self.make_room()?;
         let mime = mime_for_source(&request.source);
         self.takes.insert(request.id, Take {
-            status: TakeStatus { id: request.id, state: "preparing", bytes: 0, hash: None, error: None, protection: "ram", upload_path: request.upload_path.clone(), mime },
-            request, payload: None, charge: MAX_TAKE_BYTES, cancel,
+            status: TakeStatus { transfer: request.transfer, id: request.id, attempt: request.attempt, state: TakeState::Preparing,
+                bytes: 0, hash: None, error: None, protection: "ram", mime },
+            request, payload: None, charge: MAX_TAKE_BYTES, previous_attempt: None,
         });
         Ok(true)
     }
 
-    fn install(&mut self, id: Uuid, payload: Arc<[u8]>) -> Result<(), String> {
-        if payload.len() > MAX_TAKE_BYTES { return Err("encoded take exceeds 16 MiB; request a shorter window".into()); }
-        let take = self.takes.get_mut(&id).ok_or("keep reservation disappeared")?;
-        if take.status.state != "preparing" { return Err("keep was cancelled before reservation completed".into()); }
-        take.status.bytes = payload.len();
-        take.charge = payload.len();
-        take.payload = Some(payload);
-        take.status.state = "uploading";
-        Ok(())
+    fn get(&self, id: Uuid) -> Result<&Take, String> {
+        self.takes.get(&id).ok_or_else(|| "unknown keep id; RAM takes do not survive daemon restart".into())
+    }
+
+    fn get_mut(&mut self, id: Uuid) -> Result<&mut Take, String> {
+        self.takes.get_mut(&id).ok_or_else(|| "unknown keep id; RAM takes do not survive daemon restart".into())
+    }
+
+    fn cancel(&mut self, id: Uuid) -> Result<serde_json::Value, String> {
+        if let Some(take) = self.takes.get_mut(&id) {
+            take.cancel();
+            return serde_json::to_value(&take.status).map_err(|e| e.to_string());
+        }
+        if !self.unknown_cancels.contains(&id) {
+            self.make_room()?;
+            self.unknown_cancels.push_back(id);
+        }
+        Ok(serde_json::json!({"transfer":KeepTransfer::PullV1,"id":id,"state":"cancelled","bytes":0,"protection":"none"}))
     }
 }
 
@@ -149,7 +247,6 @@ pub struct CaptureControl {
     observation: Option<Arc<Mutex<crate::observer::Observation>>>,
     pcm: Arc<Mutex<crate::pcm_history::PcmHistoryStore>>,
     devices: Arc<Mutex<crate::device_supervisor::DevicesReport>>,
-    ssh: kaijutsu_client::SshConfig,
     pool: Arc<Mutex<Pool>>,
     node: String,
     instance: String,
@@ -164,12 +261,31 @@ pub struct CaptureControl {
 }
 
 impl CaptureControl {
-    pub fn new(engine: &crate::Engine, ssh: kaijutsu_client::SshConfig, node: String, instance: String) -> Self {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_fixture_histories(
+        node: &str,
+        instance: &str,
+        clock: kaijutsu_client::KernelClockHandle,
+        observation: Arc<Mutex<crate::observer::Observation>>,
+        pcm: Arc<Mutex<crate::pcm_history::PcmHistoryStore>>,
+    ) -> Self {
+        Self {
+            observation: Some(observation),
+            pcm,
+            devices: Arc::new(Mutex::new(crate::device_supervisor::DevicesReport::default())),
+            pool: Arc::new(Mutex::new(Pool::default())),
+            node: node.into(),
+            instance: instance.into(),
+            clock,
+            pcm_keep_enabled: true,
+        }
+    }
+
+    pub fn new(engine: &crate::Engine, node: String, instance: String) -> Self {
         Self {
             observation: engine.observation.clone(),
             pcm: engine.pcm.clone(),
             devices: engine.devices.clone(),
-            ssh,
             pool: Arc::new(Mutex::new(Pool::default())),
             node,
             instance,
@@ -185,7 +301,9 @@ impl CaptureControl {
     }
 
     pub fn shutdown(&self) {
-        for take in self.pool.lock().expect("take pool lock poisoned").takes.values() { let _ = take.cancel.send(true); }
+        let mut pool = self.pool.lock().expect("take pool lock poisoned");
+        pool.shutting_down = true;
+        for take in pool.takes.values_mut() { take.cancel(); }
     }
 
     pub async fn handle(&self, action: &str, params: &[u8]) -> Result<Vec<u8>, String> {
@@ -206,65 +324,66 @@ impl CaptureControl {
                 inventory["devices"] = serde_json::to_value(devices).map_err(|e| e.to_string())?;
                 inventory["node"] = self.node.clone().into();
                 inventory["instance"] = self.instance.clone().into();
+                inventory["transfer"] = serde_json::to_value(KeepTransfer::PullV1).map_err(|e| e.to_string())?;
                 inventory
             }
             "keep" => {
                 let request: KeepRequest = serde_json::from_slice(params).map_err(|e| e.to_string())?;
                 validate_request(&request)?;
-                self.keep(request).await?
+                self.keep(request)?
             }
             "midi_window" => {
                 let request: MidiWindowRequest = serde_json::from_slice(params).map_err(|e| e.to_string())?;
                 self.midi_window(request).await?
             }
-            "keep_status" | "keep_cancel" | "keep_release" | "keep_retry" => {
-                let params: serde_json::Value = serde_json::from_slice(params).map_err(|e| e.to_string())?;
-                let id: Uuid = params.get("id").and_then(|v| v.as_str()).ok_or("keep id is required")?
-                    .parse().map_err(|_| "invalid keep id")?;
-                if action == "keep_retry" {
-                    let path = params.get("upload_path").and_then(|v| v.as_str()).ok_or("upload_path is required")?;
-                    validate_path(path)?;
-                    {
-                        let mut pool = self.pool.lock().expect("take pool lock poisoned");
-                        let take = pool.takes.get_mut(&id).ok_or("unknown keep id; RAM takes do not survive daemon restart")?;
-                        if take.status.state != "failed" { return Err("only a failed upload can be retried".into()); }
-                        if path == take.request.upload_path { return Err("retry requires a fresh staging path".into()); }
-                        if take.request.source.starts_with("pcm:") && !self.pcm_keep_enabled {
-                            return Err("PCM keep export is disabled on this node (--hold-pcm-keep)".into());
-                        }
-                        take.request.upload_path = path.to_string();
-                        take.status.upload_path = path.to_string();
-                        take.cancel = watch::channel(false).0;
-                        take.status.state = "uploading";
-                        take.status.error = None;
-                    }
-                    self.start_upload(id)?;
+            "keep_status" => {
+                let KeepId { id } = serde_json::from_slice(params).map_err(|e| e.to_string())?;
+                let pool = self.pool.lock().expect("take pool lock poisoned");
+                serde_json::to_value(&pool.get(id)?.status).map_err(|e| e.to_string())?
+            }
+            "keep_cancel" => {
+                let KeepId { id } = serde_json::from_slice(params).map_err(|e| e.to_string())?;
+                self.pool.lock().expect("take pool lock poisoned").cancel(id)?
+            }
+            "keep_read" => {
+                let KeepRead { id, attempt, hash, offset, length } = serde_json::from_slice(params).map_err(|e| e.to_string())?;
+                let pool = self.pool.lock().expect("take pool lock poisoned");
+                let take = pool.get(id)?;
+                self.check_pcm_gate(&take.request.source)?;
+                if take.status.state != TakeState::Ready || take.status.attempt != attempt || take.status.hash.as_ref() != Some(&hash) {
+                    return Err("keep read requires the current ready attempt and hash".into());
                 }
+                // Copy only the requested range. No cloned artifact can outlive
+                // the charge if a cancel or release lands after this reply.
+                return take.payload.as_ref().ok_or("ready take has no protected bytes")?.read(offset, length);
+            }
+            "keep_release" => {
+                let KeepRelease { id, attempt, hash } = serde_json::from_slice(params).map_err(|e| e.to_string())?;
                 let mut pool = self.pool.lock().expect("take pool lock poisoned");
-                if action == "keep_cancel" && !pool.takes.contains_key(&id) {
-                    return serde_json::to_vec(&serde_json::json!({"id":id,"state":"cancelled","bytes":0,"protection":"none"}))
-                        .map_err(|e| e.to_string());
+                let take = pool.get_mut(id)?;
+                if !matches!(take.status.state, TakeState::Ready | TakeState::Released)
+                    || take.status.attempt != attempt || take.status.hash.as_ref() != Some(&hash)
+                {
+                    return Err("keep release requires the attempt and hash accepted by the kernel".into());
                 }
-                let take = pool.takes.get_mut(&id).ok_or("unknown keep id; RAM takes do not survive daemon restart")?;
-                if action == "keep_release" {
-                    let hash = params.get("hash").and_then(|v| v.as_str()).ok_or("accepted hash is required")?;
-                    if !matches!(take.status.state, "uploaded" | "released") || take.status.hash.as_deref() != Some(hash) {
-                        return Err("keep release requires the uploaded hash accepted by the kernel".into());
+                take.discard();
+                take.status.state = TakeState::Released;
+                serde_json::to_value(&take.status).map_err(|e| e.to_string())?
+            }
+            "keep_retry" => {
+                let KeepRetry { id, previous_attempt, attempt } = serde_json::from_slice(params).map_err(|e| e.to_string())?;
+                let mut pool = self.pool.lock().expect("take pool lock poisoned");
+                let take = pool.get_mut(id)?;
+                self.check_pcm_gate(&take.request.source)?;
+                if take.status.state != TakeState::Ready || take.payload.is_none() {
+                    return Err("only a ready take with protected bytes can be retried".into());
+                }
+                if take.status.attempt != attempt || take.previous_attempt != Some(previous_attempt) {
+                    if take.status.attempt != previous_attempt || attempt == previous_attempt {
+                        return Err("keep retry requires the current attempt and a new attempt".into());
                     }
-                    take.payload = None;
-                    take.charge = 0;
-                    take.status.state = "released";
-                    take.status.protection = "none";
-                } else if action == "keep_cancel" {
-                    if matches!(take.status.state, "preparing" | "uploading" | "cancelling") {
-                        take.status.state = "cancelling";
-                        let _ = take.cancel.send(true);
-                    } else {
-                        take.payload = None;
-                        take.charge = 0;
-                        take.status.state = "cancelled";
-                        take.status.protection = "none";
-                    }
+                    take.previous_attempt = Some(previous_attempt);
+                    take.status.attempt = attempt;
                 }
                 serde_json::to_value(&take.status).map_err(|e| e.to_string())?
             }
@@ -273,58 +392,43 @@ impl CaptureControl {
         serde_json::to_vec(&value).map_err(|e| e.to_string())
     }
 
-    async fn keep(&self, request: KeepRequest) -> Result<serde_json::Value, String> {
-        if request.source.starts_with("pcm:") {
-            if !self.pcm_keep_enabled {
-                return Err("PCM keep export is disabled on this node (--hold-pcm-keep)".into());
-            }
-        } else if self.observation.is_none() {
-            return Err("MIDI is disabled".into());
+    fn check_pcm_gate(&self, source: &str) -> Result<(), String> {
+        if source.starts_with("pcm:") && !self.pcm_keep_enabled {
+            return Err("PCM keep export is disabled on this node (--hold-pcm-keep)".into());
         }
-        let inserted = self.pool.lock().expect("take pool lock poisoned").reserve(request.clone())?;
-        if !inserted {
-            return serde_json::to_value(&self.pool.lock().expect("take pool lock poisoned").takes[&request.id].status)
-                .map_err(|e| e.to_string());
-        }
-        // The request owns preparation; dropping an RPC waiter must not strand
-        // its charged reservation while a blocking snapshot is still running.
-        let owner = self.clone();
-        let (reply, result) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move { let _ = reply.send(owner.prepare(request).await); });
-        result.await.map_err(|_| "keep preparation task stopped".to_string())?
+        Ok(())
     }
 
-    async fn prepare(&self, request: KeepRequest) -> Result<serde_json::Value, String> {
+    fn keep(&self, request: KeepRequest) -> Result<serde_json::Value, String> {
+        self.check_pcm_gate(&request.source)?;
+        if !request.source.starts_with("pcm:") && self.observation.is_none() {
+            return Err("MIDI is disabled".into());
+        }
+        let (inserted, status) = {
+            let mut pool = self.pool.lock().expect("take pool lock poisoned");
+            let inserted = pool.reserve(request.clone())?;
+            (inserted, pool.get(request.id)?.status.clone())
+        };
+        if inserted {
+            // Preparation and its charge belong to the reservation, not the
+            // RPC waiter. Cancellation settles only after the worker returns.
+            let owner = self.clone();
+            tokio::spawn(async move { owner.prepare(request).await; });
+        }
+        serde_json::to_value(status).map_err(|e| e.to_string())
+    }
+
+    async fn prepare(&self, request: KeepRequest) {
         let result = if request.source.starts_with("pcm:") {
             self.prepare_pcm(&request).await
-        } else if self.observation.is_none() {
-            Err("MIDI is disabled".into())
         } else {
             self.prepare_midi(&request).await
         };
-        let payload = match result {
-            Ok(payload) => payload,
-            Err(error) => {
-                self.pool.lock().expect("take pool lock poisoned").takes.remove(&request.id);
-                return Err(error);
-            }
-        };
-        {
-            let mut pool = self.pool.lock().expect("take pool lock poisoned");
-            if let Err(error) = pool.install(request.id, payload) {
-                if let Some(take) = pool.takes.get_mut(&request.id) {
-                    take.charge = 0; take.status.state = "cancelled";
-                    take.status.protection = "none";
-                }
-                return Err(error);
-            }
-        }
-        self.start_upload(request.id)?;
-        serde_json::to_value(&self.pool.lock().expect("take pool lock poisoned").takes[&request.id].status)
-            .map_err(|e| e.to_string())
+        let mut pool = self.pool.lock().expect("take pool lock poisoned");
+        pool.get_mut(request.id).expect("charged reservation cannot be evicted").finish(result);
     }
 
-    async fn prepare_midi(&self, selection: &KeepRequest) -> Result<Arc<[u8]>, String> {
+    async fn prepare_midi(&self, selection: &KeepRequest) -> Result<PreparedCapture, String> {
         let observation = self.observation.clone().ok_or("MIDI is disabled")?;
         let selection = selection.clone();
         let node = self.node.clone();
@@ -366,7 +470,7 @@ impl CaptureControl {
                 window_end_ns, window_start_ns, clock, window };
             let mut writer = LimitedWriter(Vec::new());
             serde_json::to_writer(&mut writer, &artifact).map_err(|e| e.to_string())?;
-            Ok::<Arc<[u8]>, String>(writer.0.into())
+            PreparedCapture::new(writer.0.into())
         }).await.unwrap_or_else(|e| Err(format!("keep worker failed: {e}")))
     }
 
@@ -434,7 +538,7 @@ impl CaptureControl {
         }).await.unwrap_or_else(|e| Err(format!("midi_window worker failed: {e}")))
     }
 
-    async fn prepare_pcm(&self, selection: &KeepRequest) -> Result<Arc<[u8]>, String> {
+    async fn prepare_pcm(&self, selection: &KeepRequest) -> Result<PreparedCapture, String> {
         let pcm = self.pcm.clone();
         let selection = selection.clone();
         let node = self.node.clone();
@@ -472,40 +576,9 @@ impl CaptureControl {
                 (snapshot, head.at, head.frame)
             };
             remap_window_to_kernel_time(&mut snapshot.window, head_frame, head_at, captured_at, kernel_now_ns, snapshot.drift_ppb);
-            encode_pcm_artifact(&selection, &node, &instance, clock_snapshot, &snapshot).map(Into::into)
+            let bytes = encode_pcm_artifact(&selection, &node, &instance, clock_snapshot, &snapshot)?;
+            PreparedCapture::new(bytes.into())
         }).await.unwrap_or_else(|e| Err(format!("keep worker failed: {e}")))
-    }
-
-    fn start_upload(&self, id: Uuid) -> Result<(), String> {
-        let (payload, path, cancel) = {
-            let pool = self.pool.lock().expect("take pool lock poisoned");
-            let take = pool.takes.get(&id).ok_or("unknown keep id")?;
-            (take.payload.clone().ok_or("keep has no protected material")?, take.request.upload_path.clone(), take.cancel.subscribe())
-        };
-        let pool = self.pool.clone();
-        let ssh = self.ssh.clone();
-        tokio::spawn(async move {
-            let result = crate::capture_export::upload(ssh, path, payload, cancel).await;
-            let mut pool = pool.lock().expect("take pool lock poisoned");
-            if let Some(take) = pool.takes.get_mut(&id) {
-                if take.status.state == "cancelling" {
-                    take.payload = None; take.charge = 0; take.status.state = "cancelled";
-                    take.status.protection = "none";
-                } else {
-                    match result {
-                        Ok(upload) => {
-                            if upload.bytes != take.status.bytes as u64 {
-                                take.status.state = "failed"; take.status.error = Some("uploaded take length mismatch".into());
-                            } else {
-                                take.status.state = "uploaded"; take.status.hash = Some(upload.hash.to_string());
-                            }
-                        }
-                        Err(error) => { take.status.state = "failed"; take.status.error = Some(error); }
-                    }
-                }
-            }
-        });
-        Ok(())
     }
 }
 
@@ -625,14 +698,6 @@ fn validate_request(request: &KeepRequest) -> Result<(), String> {
         }
     }
     if request.source.len() > 256 { return Err("source address is too long".into()); }
-    validate_path(&request.upload_path)
-}
-
-fn validate_path(path: &str) -> Result<(), String> {
-    let token = path.strip_prefix("/tmp/kaijutsu-audio-").and_then(|p| p.strip_suffix("/capture.json"))
-        .ok_or("keep requires a kernel-owned capture staging path")?;
-    let id: Uuid = token.parse().map_err(|_| "invalid capture staging id")?;
-    if id.to_string() != token { return Err("capture staging id must be canonical".into()); }
     Ok(())
 }
 
@@ -652,8 +717,8 @@ impl std::io::Write for LimitedWriter {
 mod tests {
     use super::*;
     fn request() -> KeepRequest {
-        KeepRequest { id: Uuid::new_v4(), source: "24:0".into(), generation: Uuid::new_v4(), seconds: 10,
-            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()), window: None }
+        KeepRequest { transfer: KeepTransfer::PullV1, id: Uuid::new_v4(), attempt: Uuid::new_v4(),
+            source: "24:0".into(), generation: Uuid::new_v4(), seconds: 10, window: None }
     }
 
     #[test]
@@ -667,11 +732,14 @@ mod tests {
         assert!(validate_request(&request).is_err());
         request.window = Some(KeepWindow { start_epoch_ns: 0, end_epoch_ns: (MAX_WINDOW_SECONDS + 1) * 1_000_000_000 });
         assert!(validate_request(&request).is_err());
-        let parsed: KeepRequest = serde_json::from_value(serde_json::json!({
-            "id": request.id, "source": "pcm:bluebox:0", "generation": request.generation, "seconds": 10,
-            "upload_path": request.upload_path, "window": {"start_epoch_ns": 1, "end_epoch_ns": 2},
-        })).unwrap();
+        let mut wire = serde_json::json!({
+            "transfer": "pull-v1", "id": request.id, "attempt": request.attempt, "source": "pcm:mic",
+            "generation": request.generation, "seconds": 10, "window": {"start_epoch_ns": 1, "end_epoch_ns": 2},
+        });
+        let parsed: KeepRequest = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(parsed.window, Some(KeepWindow { start_epoch_ns: 1, end_epoch_ns: 2 }));
+        wire["upload_path"] = "/work/capture.json".into();
+        assert!(serde_json::from_value::<KeepRequest>(wire).is_err());
     }
 
     #[test]
@@ -702,15 +770,27 @@ mod tests {
     }
 
     #[test]
-    fn owned_payload_remains_protected_until_release() {
+    fn small_ready_artifacts_still_count_against_the_active_take_limit() {
         let mut pool = Pool::default();
-        let request = request();
-        pool.reserve(request.clone()).unwrap();
-        pool.install(request.id, Arc::from(&b"take"[..])).unwrap();
-        let take = pool.takes.get(&request.id).unwrap();
-        assert_eq!(take.status.state, "uploading");
-        assert_eq!(take.charge, 4);
-        assert_eq!(take.payload.as_deref(), Some(&b"take"[..]));
+        for _ in 0..MAX_TAKES {
+            let take = request();
+            pool.reserve(take.clone()).unwrap();
+            pool.get_mut(take.id).unwrap().finish(PreparedCapture::new(Arc::from(&b"take"[..])));
+        }
+        assert!(pool.reserve(request()).unwrap_err().contains("budget exhausted"));
+    }
+
+    #[test]
+    fn cancel_tombstones_are_bounded_and_do_not_evict_a_charged_reservation() {
+        let mut pool = Pool::default();
+        let active = request();
+        pool.reserve(active.clone()).unwrap();
+        for _ in 0..MAX_RECORDS { pool.cancel(Uuid::new_v4()).unwrap(); }
+        let late = request();
+        for _ in 0..2 { assert_eq!(pool.cancel(late.id).unwrap()["state"], "cancelled"); }
+        assert_eq!(pool.unknown_cancels.len() + pool.takes.len(), MAX_RECORDS);
+        assert_eq!(pool.get(active.id).unwrap().charge, MAX_TAKE_BYTES);
+        assert!(pool.reserve(late).unwrap_err().contains("already cancelled"));
     }
 
     fn controller() -> CaptureControl {
@@ -718,7 +798,6 @@ mod tests {
             observation: None,
             pcm: Arc::new(Mutex::new(crate::pcm_history::PcmHistoryStore::default())),
             devices: Default::default(),
-            ssh: kaijutsu_client::SshConfig::default(),
             pool: Arc::new(Mutex::new(Pool::default())),
             node: "audio/test".into(),
             instance: "test".into(),
@@ -727,48 +806,93 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn cancel_unknown_is_idempotent_and_release_requires_accepted_hash() {
-        let control = controller();
-        let request = request();
-        let cancel = serde_json::to_vec(&serde_json::json!({"id":request.id})).unwrap();
-        let response: serde_json::Value = serde_json::from_slice(&control.handle("keep_cancel", &cancel).await.unwrap()).unwrap();
-        assert_eq!(response["state"], "cancelled");
-        {
-            let mut pool = control.pool.lock().unwrap();
-            pool.reserve(request.clone()).unwrap();
-            pool.install(request.id, Arc::from(&b"take"[..])).unwrap();
-            let take = pool.takes.get_mut(&request.id).unwrap();
-            take.status.state = "uploaded";
-            take.status.hash = Some("accepted".into());
-        }
-        let wrong = serde_json::to_vec(&serde_json::json!({"id":request.id,"hash":"wrong"})).unwrap();
-        assert!(control.handle("keep_release", &wrong).await.is_err());
-        assert_eq!(control.pool.lock().unwrap().takes[&request.id].charge, 4);
-        let release = serde_json::to_vec(&serde_json::json!({"id":request.id,"hash":"accepted"})).unwrap();
-        for _ in 0..2 { control.handle("keep_release", &release).await.unwrap(); }
-        assert_eq!(control.pool.lock().unwrap().takes[&request.id].charge, 0);
-        assert_eq!(control.pool.lock().unwrap().takes[&request.id].status.protection, "none");
+    fn ready(control: &CaptureControl, request: &KeepRequest, bytes: Arc<[u8]>) {
+        let mut pool = control.pool.lock().unwrap();
+        pool.reserve(request.clone()).unwrap();
+        pool.get_mut(request.id).unwrap().finish(PreparedCapture::new(bytes));
+    }
+
+    async fn command(control: &CaptureControl, action: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let reply = control.handle(action, &serde_json::to_vec(&params).unwrap()).await?;
+        Ok(serde_json::from_slice(&reply).unwrap())
     }
 
     #[tokio::test]
-    async fn cancelled_upload_retains_budget_until_worker_finishes() {
-        let control = controller();
+    async fn retry_rotates_the_read_and_release_tuple_without_reencoding() {
+        let mut control = controller();
+        control.observation = Some(Arc::new(Mutex::new(crate::observer::Observation::new())));
         let request = request();
-        {
-            let mut pool = control.pool.lock().unwrap();
-            pool.reserve(request.clone()).unwrap();
-            pool.install(request.id, Arc::from(&b"take"[..])).unwrap();
+        let bytes: Arc<[u8]> = Arc::from(&[0, 200, 1, 255][..]);
+        let hash = ContentHash::from_data(&bytes);
+        let retained = Arc::downgrade(&bytes);
+        ready(&control, &request, bytes);
+        let id = request.id;
+        let old = request.attempt;
+        let attempt = Uuid::new_v4();
+        let retry = serde_json::json!({"id":id,"previous_attempt":old,"attempt":attempt});
+        for _ in 0..2 {
+            let status = command(&control, "keep_retry", retry.clone()).await.unwrap();
+            assert_eq!(status["transfer"], "pull-v1");
+            assert_eq!(status["state"], "ready");
+            assert_eq!(status["attempt"], attempt.to_string());
+            assert_eq!(status["hash"], hash.as_str());
+            assert_eq!(status["bytes"], 4);
         }
-        let cancel = serde_json::to_vec(&serde_json::json!({"id":request.id})).unwrap();
-        control.handle("keep_cancel", &cancel).await.unwrap();
-        let pool = control.pool.lock().unwrap();
-        assert_eq!(pool.takes[&request.id].status.state, "cancelling");
-        assert_eq!(pool.takes[&request.id].charge, 4);
+        let replay = command(&control, "keep", serde_json::to_value(&request).unwrap()).await.unwrap();
+        assert_eq!(replay["attempt"], attempt.to_string());
+        assert_eq!(replay["state"], "ready");
+        for (candidate, read_hash) in [(old, hash.clone()), (attempt, ContentHash::from_data(b"wrong"))] {
+            let read = serde_json::to_vec(&serde_json::json!({"id":id,"attempt":candidate,"hash":read_hash,"offset":1,"length":2})).unwrap();
+            assert!(control.handle("keep_read", &read).await.is_err());
+            let release = serde_json::json!({"id":id,"attempt":candidate,"hash":read_hash});
+            assert!(command(&control, "keep_release", release).await.is_err());
+        }
+        let read = serde_json::to_vec(&serde_json::json!({"id":id,"attempt":attempt,"hash":hash,"offset":1,"length":2})).unwrap();
+        assert_eq!(control.handle("keep_read", &read).await.unwrap(), [200, 1]);
+        assert_eq!(control.pool.lock().unwrap().get(id).unwrap().charge, 4);
+        let release = serde_json::json!({"id":id,"attempt":attempt,"hash":hash});
+        for _ in 0..2 {
+            let status = command(&control, "keep_release", release.clone()).await.unwrap();
+            assert_eq!(status["state"], "released");
+            assert_eq!(status["bytes"], 4);
+            assert_eq!(status["hash"], hash.as_str());
+            assert_eq!(status["protection"], "none");
+        }
+        let cancelled = command(&control, "keep_cancel", serde_json::json!({"id":id})).await.unwrap();
+        assert_eq!(cancelled["state"], "released");
+        assert!(retained.upgrade().is_none(), "release must actually drop the artifact");
+        assert!(control.handle("keep_read", &read).await.is_err());
+        assert!(command(&control, "keep_retry", retry).await.is_err());
+    }
+
+    #[test]
+    fn cancelled_preparation_discards_success_instead_of_publishing_ready() {
+        let mut pool = Pool::default();
+        let take = request();
+        pool.reserve(take.clone()).unwrap();
+        assert_eq!(pool.cancel(take.id).unwrap()["state"], "cancelling");
+        let bytes: Arc<[u8]> = Arc::from(&b"take"[..]);
+        let retained = Arc::downgrade(&bytes);
+        pool.get_mut(take.id).unwrap().finish(PreparedCapture::new(bytes));
+        let take = pool.get(take.id).unwrap();
+        assert_eq!(take.status.state, TakeState::Cancelled);
+        assert!(take.status.hash.is_none());
+        assert_eq!(take.charge, 0);
+        assert!(retained.upgrade().is_none());
+    }
+
+    async fn settled_after_prepare(control: &CaptureControl, id: Uuid) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = command(control, "keep_status", serde_json::json!({"id":id})).await.unwrap();
+                if !matches!(status["state"].as_str(), Some("preparing" | "cancelling")) { break status; }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.unwrap()
     }
 
     #[tokio::test]
-    async fn dropping_waiter_does_not_strand_preparation_budget() {
+    async fn cancel_retains_preparation_charge_until_worker_finishes_even_on_error() {
         let mut control = controller();
         let observation = Arc::new(Mutex::new(crate::observer::Observation::new()));
         control.observation = Some(observation.clone());
@@ -777,23 +901,27 @@ mod tests {
         let blocker = std::thread::spawn(move || {
             let _guard = observation.lock().unwrap();
             locked_tx.send(()).unwrap();
-            unlock_rx.recv().unwrap();
+            let _ = unlock_rx.recv();
         });
         locked_rx.recv().unwrap();
         let request = request();
-        let worker_control = control.clone();
-        let id = request.id;
-        let waiter = tokio::spawn(async move { worker_control.keep(request).await });
-        while !control.pool.lock().unwrap().takes.contains_key(&id) { tokio::task::yield_now().await; }
-        waiter.abort();
-        let _ = waiter.await;
+        let keep = serde_json::to_value(&request).unwrap();
+        let status = command(&control, "keep", keep.clone()).await.unwrap();
+        assert_eq!(status["state"], "preparing");
+        let cancel = serde_json::json!({"id":request.id});
+        let status = command(&control, "keep_cancel", cancel.clone()).await.unwrap();
+        assert_eq!(status["state"], "cancelling");
+        assert_eq!(status["protection"], "ram");
+        assert_eq!(control.pool.lock().unwrap().get(request.id).unwrap().charge, MAX_TAKE_BYTES);
         unlock_tx.send(()).unwrap();
         blocker.join().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while control.pool.lock().unwrap().takes.contains_key(&id) {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        }).await.unwrap();
+        let status = settled_after_prepare(&control, request.id).await;
+        assert_eq!(status["state"], "cancelled");
+        assert_eq!(status["protection"], "none");
+        assert!(status["error"].is_null());
+        assert_eq!(control.pool.lock().unwrap().get(request.id).unwrap().charge, 0);
+        assert_eq!(command(&control, "keep_cancel", cancel).await.unwrap(), status);
+        assert_eq!(command(&control, "keep", keep).await.unwrap(), status);
     }
 
     #[test]
@@ -809,6 +937,7 @@ mod tests {
             &control.handle("inventory", b"{}").await.unwrap()
         ).unwrap();
         assert_eq!(value["state"], "disabled");
+        assert_eq!(value["transfer"], "pull-v1");
         assert_eq!(value["pcm"]["state"], "disabled");
         assert_eq!(value["pcm"]["mime"], "audio/wav");
         assert_eq!(value["pcm"]["sources"].as_array().unwrap().len(), 0);
@@ -820,114 +949,48 @@ mod tests {
     async fn non_pcm_refusals_on_midi_disabled_controller_do_not_strand_budget() {
         let control = controller();
         for _ in 0..2 {
-            let request = KeepRequest {
-                id: Uuid::new_v4(),
-                source: "24:0".into(),
-                generation: Uuid::new_v4(),
-                seconds: 1,
-                upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
-                window: None,
-            };
-            let params = serde_json::to_vec(&serde_json::json!({
-                "id": request.id,
-                "source": request.source,
-                "generation": request.generation,
-                "seconds": request.seconds,
-                "upload_path": request.upload_path,
-            })).unwrap();
-            let error = control.handle("keep", &params).await.unwrap_err();
+            let value = serde_json::to_value(request()).unwrap();
+            let error = command(&control, "keep", value).await.unwrap_err();
             assert!(error.contains("MIDI is disabled"), "{error}");
         }
         assert!(control.pool.lock().unwrap().takes.is_empty(), "refusals must not retain charged reservations");
-        let pcm_request = KeepRequest {
-            id: Uuid::new_v4(),
-            source: "pcm:mic".into(),
-            generation: Uuid::new_v4(),
-            seconds: 1,
-            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
-            window: None,
-        };
-        assert!(
-            control.pool.lock().unwrap().reserve(pcm_request).unwrap(),
-            "valid PCM admission must not be blocked by MIDI refusals"
-        );
+        let pcm_request = KeepRequest { source: "pcm:mic".into(), ..request() };
+        assert!(control.pool.lock().unwrap().reserve(pcm_request).unwrap());
     }
 
     #[tokio::test]
-    async fn pcm_keep_and_retry_are_refused_while_held() {
+    async fn pcm_keep_read_and_retry_are_refused_while_held() {
         let control = controller();
-        let request = KeepRequest {
-            id: Uuid::new_v4(),
-            source: "pcm:mic".into(),
-            generation: Uuid::new_v4(),
-            seconds: 1,
-            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
-            window: None,
-        };
-        let params = serde_json::to_vec(&serde_json::json!({
-            "id": request.id,
-            "source": request.source,
-            "generation": request.generation,
-            "seconds": request.seconds,
-            "upload_path": request.upload_path,
-        })).unwrap();
-        let error = control.handle("keep", &params).await.unwrap_err();
-        assert!(error.to_lowercase().contains("disabled"), "{error}");
+        let request = KeepRequest { source: "pcm:mic".into(), ..request() };
+        let error = command(&control, "keep", serde_json::to_value(&request).unwrap()).await.unwrap_err();
+        assert!(error.contains("--hold-pcm-keep"), "{error}");
         assert!(control.pool.lock().unwrap().takes.is_empty());
 
-        let retry_request = KeepRequest {
-            id: Uuid::new_v4(),
-            source: "pcm:retry".into(),
-            generation: Uuid::new_v4(),
-            seconds: 1,
-            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
-            window: None,
-        };
-        control.pool.lock().unwrap().reserve(retry_request.clone()).unwrap();
-        control
-            .pool
-            .lock()
-            .unwrap()
-            .takes
-            .get_mut(&retry_request.id)
-            .unwrap()
-            .status
-            .state = "failed";
-        let fresh_path = format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4());
-        let retry_params = serde_json::to_vec(&serde_json::json!({
-            "id": retry_request.id,
-            "upload_path": fresh_path,
-        })).unwrap();
-        let error = control.handle("keep_retry", &retry_params).await.unwrap_err();
-        assert!(error.to_lowercase().contains("disabled"), "{error}");
-        assert_eq!(
-            control.pool.lock().unwrap().takes[&retry_request.id].request.upload_path,
-            retry_request.upload_path
-        );
+        let bytes = &b"take"[..];
+        ready(&control, &request, Arc::from(bytes));
+        let retry = serde_json::json!({"id":request.id,"previous_attempt":request.attempt,"attempt":Uuid::new_v4()});
+        let error = command(&control, "keep_retry", retry).await.unwrap_err();
+        assert!(error.contains("--hold-pcm-keep"), "{error}");
+        let read = serde_json::json!({"id":request.id,"attempt":request.attempt,"hash":ContentHash::from_data(bytes),"offset":0,"length":4});
+        let error = control.handle("keep_read", &serde_json::to_vec(&read).unwrap()).await.unwrap_err();
+        assert!(error.contains("--hold-pcm-keep"), "{error}");
+        assert_eq!(control.pool.lock().unwrap().get(request.id).unwrap().status.attempt, request.attempt);
     }
 
     #[tokio::test]
     async fn pcm_keep_without_a_head_fails_explicitly_without_stranding_budget() {
         let mut control = controller();
         control.pcm_keep_enabled = true;
-        let request = KeepRequest {
-            id: Uuid::new_v4(),
-            source: "pcm:mic".into(),
-            generation: Uuid::new_v4(),
-            seconds: 1,
-            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
-            window: None,
-        };
-        let params = serde_json::to_vec(&serde_json::json!({
-            "id": request.id,
-            "source": request.source,
-            "generation": request.generation,
-            "seconds": request.seconds,
-            "upload_path": request.upload_path,
-        })).unwrap();
-        let error = control.handle("keep", &params).await.unwrap_err();
-        assert!(error.contains("read head"), "{error}");
-        assert!(control.pool.lock().unwrap().takes.is_empty());
+        let request = KeepRequest { source: "pcm:mic".into(), ..request() };
+        let status = command(&control, "keep", serde_json::to_value(&request).unwrap()).await.unwrap();
+        assert_eq!(status["state"], "preparing");
+        let status = settled_after_prepare(&control, request.id).await;
+        assert_eq!(status["state"], "failed");
+        assert!(status["error"].as_str().unwrap().contains("read head"));
+        assert_eq!(status["protection"], "none");
+        assert_eq!(status["bytes"], 0);
+        assert!(status["hash"].is_null());
+        assert_eq!(control.pool.lock().unwrap().get(request.id).unwrap().charge, 0);
     }
 
     #[test]
@@ -1057,7 +1120,8 @@ mod tests {
             source: "pcm:fake".into(),
             generation,
             seconds: 8,
-            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            transfer: KeepTransfer::PullV1,
+            attempt: Uuid::new_v4(),
             window: None,
         };
         let store_arc = Arc::new(Mutex::new(store));
@@ -1070,7 +1134,7 @@ mod tests {
             .unwrap()
             .block_on(control.prepare_pcm(&selection))
             .unwrap();
-        let parsed = parse_pcm_wav(&wav).unwrap();
+        let parsed = parse_pcm_wav(wav.as_bytes()).unwrap();
         assert_eq!(parsed.format, format);
         assert_eq!(parsed.frames, 8 * u64::from(rate));
         assert_eq!(parsed.data.len(), 8 * rate as usize * frame_bytes);
@@ -1153,7 +1217,8 @@ mod tests {
             source: "pcm:stale".into(),
             generation,
             seconds: 1,
-            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            transfer: KeepTransfer::PullV1,
+            attempt: Uuid::new_v4(),
             window: None,
         };
         let error = control.prepare_pcm(&selection).await.unwrap_err();
@@ -1247,11 +1312,12 @@ mod tests {
             source: "pcm:clock".into(),
             generation,
             seconds: 1,
-            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            transfer: KeepTransfer::PullV1,
+            attempt: Uuid::new_v4(),
             window: None,
         };
         let wav = control.prepare_pcm(&selection).await.unwrap();
-        let parsed = parse_pcm_wav(&wav).unwrap();
+        let parsed = parse_pcm_wav(wav.as_bytes()).unwrap();
         let manifest: serde_json::Value =
             serde_json::from_slice(parsed.manifest.as_ref().unwrap()).unwrap();
         let start_ns = manifest["window_start_ns"].as_u64().unwrap();
@@ -1313,7 +1379,8 @@ mod tests {
             source: "pcm:future".into(),
             generation,
             seconds: 1,
-            upload_path: format!("/tmp/kaijutsu-audio-{}/capture.json", Uuid::new_v4()),
+            transfer: KeepTransfer::PullV1,
+            attempt: Uuid::new_v4(),
             window: None,
         };
         let error = control.prepare_pcm(&selection).await.unwrap_err();

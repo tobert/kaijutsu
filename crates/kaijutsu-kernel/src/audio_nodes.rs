@@ -25,6 +25,7 @@ pub const AUDIO_ACTIONS: &[&str] = &[
     "midi_window",
     "keep",
     "keep_status",
+    "keep_read",
     "keep_retry",
     "keep_cancel",
     "keep_release",
@@ -45,7 +46,7 @@ pub struct AudioRequest {
     pub action: String,
     /// JSON-encoded parameters.
     pub params: Vec<u8>,
-    /// Oneshot channel for the daemon's JSON reply or error message.
+    /// Daemon reply: JSON except for the raw Data returned by `keep_read`.
     pub reply: oneshot::Sender<Result<Vec<u8>, String>>,
 }
 
@@ -158,6 +159,12 @@ impl AudioNodeRegistry {
         is_mine
     }
 
+    pub(crate) fn attachment_for(
+        &self, node: &str, instance: &str,
+    ) -> Option<(&AudioNodeInfo, &mpsc::Sender<AudioRequest>)> {
+        self.nodes.get(instance).filter(|(info, _)| info.node == node).map(|(info, sender)| (info, sender))
+    }
+
     /// The request channel and owner of `instance`, only when it is an
     /// instance of `node`: a token reused under another node never answers.
     pub fn sender_for(
@@ -165,10 +172,7 @@ impl AudioNodeRegistry {
         node: &str,
         instance: &str,
     ) -> Option<(mpsc::Sender<AudioRequest>, PrincipalId)> {
-        self.nodes
-            .get(instance)
-            .filter(|(info, _)| info.node == node)
-            .map(|(info, s)| (s.clone(), info.principal))
+        self.attachment_for(node, instance).map(|(info, sender)| (sender.clone(), info.principal))
     }
 
     /// Every attached instance of `node`.

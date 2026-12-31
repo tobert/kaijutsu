@@ -161,8 +161,15 @@ impl ResolveSource {
 ///   address → store → return ([`ResolveSource::Fetched`]). A mismatch is
 ///   [`SftpError::HashMismatch`]; the bad bytes are never cached.
 pub struct CasResolver<F: CasFetch> {
-    cache: FileStore,
+    cache: CasCache,
     fetch: F,
+}
+
+/// Local CAS resolution shared by SFTP and connection-local RPC fetches.
+/// The fetch future is polled only on a miss, under the per-hash lock.
+pub struct CasCache {
+    store: FileStore,
+    max_bytes: Option<usize>,
     /// Per-hash fetch locks — the single-flight gate. Concurrent misses for one
     /// hash serialize on the hash's `AsyncMutex`, so only the first crosses the
     /// wire; the rest wake to a cache hit (the double-check inside the lock). A
@@ -202,9 +209,8 @@ impl<F: CasFetch> CasResolver<F> {
     /// Build a resolver over an explicit cache directory (tests, custom roots).
     pub fn new(cache: FileStore, fetch: F) -> Self {
         Self {
-            cache,
+            cache: CasCache { store: cache, max_bytes: None, locks: Mutex::new(HashMap::new()) },
             fetch,
-            locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -226,8 +232,45 @@ impl<F: CasFetch> CasResolver<F> {
 
     /// Resolve an object to its bytes, fetching and caching on a miss (single-flight per hash).
     pub async fn resolve(&self, hash: &ContentHash) -> Result<(Vec<u8>, ResolveSource), SftpError> {
+        self.cache.resolve(hash, self.fetch.fetch(hash)).await
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CasCacheError {
+    #[error("local CAS cache: {0}")]
+    Store(#[from] StoreError),
+    #[error("object {expected} failed verification: bytes hash to {got} (corrupt or wrong object)")]
+    HashMismatch { expected: ContentHash, got: ContentHash },
+    #[error("object exceeds the {max_bytes}-byte CAS cache limit")]
+    TooLarge { max_bytes: usize },
+}
+
+impl From<CasCacheError> for SftpError {
+    fn from(err: CasCacheError) -> Self {
+        match err {
+            CasCacheError::Store(err) => Self::Cache(err),
+            CasCacheError::HashMismatch { expected, got } => Self::HashMismatch { expected, got },
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+}
+
+impl CasCache {
+    /// Keep whole-object allocation bounded and verify hits as well as fetched bytes.
+    pub fn bounded(store: FileStore, max_bytes: usize) -> Self {
+        Self { store, max_bytes: Some(max_bytes), locks: Mutex::new(HashMap::new()) }
+    }
+
+    /// Read a verified cached object, or resolve a miss with the supplied future.
+    /// The caller must also bound allocations within the fetch itself.
+    pub async fn resolve<E: From<CasCacheError>>(
+        &self,
+        hash: &ContentHash,
+        fetch: impl Future<Output = Result<Vec<u8>, E>>,
+    ) -> Result<(Vec<u8>, ResolveSource), E> {
         // Fast path: a cache hit needs no lock and no wire.
-        if let Some(bytes) = self.cache.retrieve(hash)? {
+        if let Some(bytes) = self.retrieve(hash)? {
             return Ok((bytes, ResolveSource::Hit));
         }
 
@@ -252,37 +295,59 @@ impl<F: CasFetch> CasResolver<F> {
             lock,
         };
         let _guard = flight.lock.lock().await;
-        self.fetch_verify_store(hash).await
-    }
-
-    /// The miss path, run under the per-hash lock: re-check the cache (a prior
-    /// holder may have just filled it), else fetch, verify, and cache. A
-    /// double-check hit here still tags [`ResolveSource::Hit`] — this call
-    /// never itself touched the wire, a concurrent sibling did.
-    async fn fetch_verify_store(
-        &self,
-        hash: &ContentHash,
-    ) -> Result<(Vec<u8>, ResolveSource), SftpError> {
         // Double-check: whoever held the lock before us may have cached it.
-        if let Some(bytes) = self.cache.retrieve(hash)? {
+        if let Some(bytes) = self.retrieve(hash)? {
             return Ok((bytes, ResolveSource::Hit));
         }
 
-        let bytes = self.fetch.fetch(hash).await?;
-
-        let got = ContentHash::from_data(&bytes);
-        if got != *hash {
-            return Err(SftpError::HashMismatch {
-                expected: hash.clone(),
-                got,
-            });
+        let bytes = fetch.await?;
+        if let Some(max_bytes) = self.max_bytes
+            && bytes.len() > max_bytes
+        {
+            return Err(CasCacheError::TooLarge { max_bytes }.into());
         }
+        verify_object(hash, &bytes)?;
 
-        // The mime is unknown at the transport layer; the clip carries the real
-        // one. The cache keys on the content hash, so the placeholder is inert.
-        self.cache.store(&bytes, "application/octet-stream")?;
+        // This layer does not know the media type. The cache keys on the hash.
+        self.store.store(&bytes, "application/octet-stream").map_err(CasCacheError::from)?;
         Ok((bytes, ResolveSource::Fetched))
     }
+
+    fn retrieve(&self, hash: &ContentHash) -> Result<Option<Vec<u8>>, CasCacheError> {
+        let Some(max_bytes) = self.max_bytes else { return Ok(self.store.retrieve(hash)?); };
+        let Some(path) = self.store.path(hash) else { return Ok(None); };
+        use std::io::{ErrorKind, Read};
+        let io_error = |source| StoreError::ReadObject { path: path.clone(), source };
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_error(err).into()),
+        };
+        let len = file.metadata().map_err(io_error)?.len();
+        if len > max_bytes as u64 {
+            return Err(CasCacheError::TooLarge { max_bytes });
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len as usize).map_err(|err| io_error(std::io::Error::other(err)))?;
+        bytes.resize(len as usize, 0);
+        file.read_exact(&mut bytes).map_err(io_error)?;
+        // Check for growth since metadata without allocating beyond the limit.
+        match file.read_exact(&mut [0]) {
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => (),
+            Err(err) => return Err(io_error(err).into()),
+            Ok(()) => return Err(io_error(std::io::Error::other("cached object grew during read")).into()),
+        }
+        verify_object(hash, &bytes)?;
+        Ok(Some(bytes))
+    }
+}
+
+fn verify_object(hash: &ContentHash, bytes: &[u8]) -> Result<(), CasCacheError> {
+    let got = ContentHash::from_data(bytes);
+    if got != *hash {
+        return Err(CasCacheError::HashMismatch { expected: hash.clone(), got });
+    }
+    Ok(())
 }
 
 /// `$XDG_CACHE_HOME/kaijutsu/cas`, falling back to `./.cache/kaijutsu/cas` if unavailable.
@@ -352,7 +417,7 @@ mod tests {
         assert_eq!(got, body, "returns the fetched bytes");
         assert_eq!(source, ResolveSource::Fetched, "a genuine miss reports Fetched");
         assert_eq!(resolver.fetch.call_count(), 1, "fetched once");
-        assert!(resolver.cache.exists(&hash), "cached the verified object");
+        assert!(resolver.cache.store.exists(&hash), "cached the verified object");
     }
 
     #[tokio::test]
@@ -435,7 +500,7 @@ mod tests {
         );
         // The lock map self-pruned after the flight settled.
         assert!(
-            resolver.locks.lock().unwrap().is_empty(),
+            resolver.cache.locks.lock().unwrap().is_empty(),
             "per-hash lock entry must be reclaimed once the flight completes"
         );
     }
@@ -464,9 +529,29 @@ mod tests {
         assert!(joined.is_err(), "the panicking fetch should surface as a JoinError");
 
         assert!(
-            resolver.locks.lock().unwrap().is_empty(),
+            resolver.cache.locks.lock().unwrap().is_empty(),
             "the single-flight lock entry must be pruned even when the fetch panics"
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_cas_cache_refuses_oversize_and_corrupt_hits() {
+        let dir = TempDir::new().unwrap();
+        let store = FileStore::at_path(dir.path());
+        let valid = store.store(b"good", "application/octet-stream").unwrap();
+        let oversize = store.store(b"excess", "application/octet-stream").unwrap();
+        let path = store.path(&valid).unwrap();
+        let cache = CasCache::bounded(store, 4);
+
+        let (bytes, source) = cache.resolve::<CasCacheError>(&valid, async { panic!("verified hit must not fetch") }).await.unwrap();
+        assert_eq!(bytes, b"good");
+        assert_eq!(source, ResolveSource::Hit);
+        let error = cache.resolve::<CasCacheError>(&oversize, async { panic!("oversize hit must not fetch") }).await.unwrap_err();
+        assert!(matches!(error, CasCacheError::TooLarge { max_bytes: 4 }));
+
+        std::fs::write(path, b"evil").unwrap();
+        let error = cache.resolve::<CasCacheError>(&valid, async { panic!("corrupt hit must not fetch") }).await.unwrap_err();
+        assert!(matches!(error, CasCacheError::HashMismatch { .. }));
     }
 
     #[tokio::test]

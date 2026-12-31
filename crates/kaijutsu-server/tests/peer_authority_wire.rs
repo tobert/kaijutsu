@@ -228,8 +228,8 @@ fn peer(nick: &str, instance: &str) -> PeerConfig {
     PeerConfig { nick: nick.to_string(), instance: instance.to_string() }
 }
 
-fn audio_node_channel() -> std::sync::mpsc::Sender<kaijutsu_client::AudioNodeInvocation> {
-    std::sync::mpsc::channel().0
+fn audio_node_channel() -> tokio::sync::mpsc::Sender<kaijutsu_client::AudioNodeInvocation> {
+    tokio::sync::mpsc::channel(1).0
 }
 
 const OTHER: Extra = Extra { name: "other", character: None, retired: false };
@@ -542,14 +542,13 @@ fn kj_audio_reaches_a_node_that_attached() {
         let root_ctx = kaijutsu_client::choose_parent(None, &roots).unwrap().context_id;
 
         let (_c, ember) = w.audio_rig_handle("ember").await;
-        let (tx, rx) = std::sync::mpsc::channel::<kaijutsu_client::AudioNodeInvocation>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         ember.attach_audio_node(&peer("audio/ember", "daemon-1"), tx).await.unwrap();
-        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            while let Ok(invocation) = rx.recv() {
-                let _ = seen_tx.send(invocation.action.clone());
-                let _ = invocation.reply.send(Ok(br#"{"endpoints":[],"marker":"from-daemon"}"#.to_vec()));
-            }
+        let handler = tokio::task::spawn_local(async move {
+            let invocation = rx.recv().await.expect("inventory reaches the daemon");
+            invocation.reply.send(Ok(br#"{"endpoints":[],"marker":"from-daemon"}"#.to_vec()))
+                .expect("kernel awaits inventory");
+            invocation.action
         });
         let answered = root
             .execute_kj_quiet(root_ctx, &["audio".into(), "devices".into(), "--node".into(), "audio/ember".into()])
@@ -557,7 +556,7 @@ fn kj_audio_reaches_a_node_that_attached() {
             .unwrap();
         assert_eq!(answered.exit_code, 0, "{}", answered.stderr);
         assert!(answered.stdout.contains("from-daemon"), "{}", answered.stdout);
-        assert_eq!(seen_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "inventory");
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), handler).await.unwrap().unwrap(), "inventory");
     });
 }
 

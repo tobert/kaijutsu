@@ -26,8 +26,8 @@ fn peer(nick: &str) -> PeerConfig {
 }
 
 /// The daemon's end of a registration. Kept alive by the test, as audiod keeps it.
-fn requests() -> (std::sync::mpsc::Sender<AudioNodeInvocation>, std::sync::mpsc::Receiver<AudioNodeInvocation>) {
-    std::sync::mpsc::channel()
+fn requests() -> (tokio::sync::mpsc::Sender<AudioNodeInvocation>, tokio::sync::mpsc::Receiver<AudioNodeInvocation>) {
+    tokio::sync::mpsc::channel(1)
 }
 
 fn connected(s: &ConnectionStatus) -> bool {

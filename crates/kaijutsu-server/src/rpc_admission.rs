@@ -28,8 +28,8 @@ use kaijutsu_kernel::runtime::context_shell::ShellPolicy;
 use kaijutsu_kernel::runtime::console_assist::{HumanOrigin, InputRefusal};
 use kaijutsu_kernel::runtime::interactive::ShellSource;
 use kaijutsu_kernel::runtime::structured::ExecutedKj;
-use kaijutsu_kernel::Kernel;
-use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId};
+use kaijutsu_kernel::{Kernel, VfsOps};
+use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId, VfsErrorKind};
 
 use crate::console_assist_wire::{self, Reader};
 use crate::rpc::{ConnectionState, DisconnectToken, SharedKernel};
@@ -156,7 +156,7 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     // AudioWorld (2 active, kaijutsu-audio — verified live audio/<host> rigs)
     RpcInventoryEntry { interface: "AudioWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
     RpcInventoryEntry { interface: "AudioWorld", ordinal: 1, method: "bindAudio", tier: RpcTier::T5, returns_capability: Some("Audio"), callback: None, notes: "refuses another PROTOCOL_MAJOR" },
-    // Audio (10 active: @0..@9)
+    // Audio (11 active: @0..@10)
     RpcInventoryEntry { interface: "Audio", ordinal: 0, method: "ping", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "liveness only" },
     RpcInventoryEntry { interface: "Audio", ordinal: 1, method: "listTracks", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "live beat tracks" },
     RpcInventoryEntry { interface: "Audio", ordinal: 2, method: "commitCapture", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_audio_capture: live rig + may_read + FacadeReq::CommitCapture" },
@@ -167,6 +167,8 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "Audio", ordinal: 7, method: "subscribeAudioEvents", tier: RpcTier::T5, returns_capability: None, callback: Some("AudioEvents"), notes: "admit_rig + timing-only topics + per-event standing/may_read" },
     RpcInventoryEntry { interface: "Audio", ordinal: 8, method: "readAudioConfig", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig + strict allowlist (/config/midi/**, audio/metronome.toml, /v/cas/**)" },
     RpcInventoryEntry { interface: "Audio", ordinal: 9, method: "listMidiProfiles", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "admit_rig + /config/midi/devices snapshot" },
+    RpcInventoryEntry { interface: "Audio", ordinal: 10, method: "openCas", tier: RpcTier::T5, returns_capability: Some("AudioCasReader"), callback: None, notes: "audited digest admission before object metadata" },
+    RpcInventoryEntry { interface: "AudioCasReader", ordinal: 0, method: "read", tier: RpcTier::T5, returns_capability: None, callback: None, notes: "pinned digest, bounded range, live rig and revision grant recheck" },
     // VideoWorld & Video (3 active, kaijutsu-video reserved)
     RpcInventoryEntry { interface: "VideoWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
     RpcInventoryEntry { interface: "VideoWorld", ordinal: 1, method: "bindVideo", tier: RpcTier::T0, returns_capability: Some("Video"), callback: None, notes: "refuses another PROTOCOL_MAJOR" },
@@ -874,6 +876,31 @@ impl RpcGate {
             connection: self.connection.clone(),
             principal,
         })
+    }
+
+    pub(crate) async fn open_audio_cas(&self, raw_hash: &str) -> Result<AudioCasReadGuard, VfsErrorKind> {
+        let rig = self.admit_rig("openCas").map_err(|_| VfsErrorKind::PermissionDenied)?;
+        if raw_hash.len() != 32 || !raw_hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(VfsErrorKind::InvalidPath);
+        }
+        rig.kernel.kernel_db.lock().cas_read_allowed(&rig.audio_cas_read(raw_hash))
+            .map_err(|stop| match stop {
+                kaijutsu_kernel::kernel_db::CasReadStop::NotFound(_) => VfsErrorKind::NotFound,
+                kaijutsu_kernel::kernel_db::CasReadStop::Refused(_) => VfsErrorKind::PermissionDenied,
+                kaijutsu_kernel::kernel_db::CasReadStop::Unrecorded(_) => VfsErrorKind::Io,
+            })?;
+
+        let cas = kaijutsu_kernel::vfs::CasFs::new(rig.kernel.kernel.cas().clone());
+        let path = std::path::Path::new(&raw_hash[..2]).join(raw_hash);
+        let stat_path = path.clone();
+        let size = audio_cas_io(move || {
+            futures::executor::block_on(cas.getattr(&stat_path))
+                .map(|attr| attr.size)
+                .map_err(|e| e.kind())
+        }).await?;
+        let reader = AudioCasReadGuard { rig, hash: raw_hash.to_owned(), path, size };
+        reader.require_current_grant()?;
+        Ok(reader)
     }
 
     /// Return a `VfsImpl` bound to a live `ConfigReach` closure so demotions
@@ -2275,7 +2302,84 @@ pub(crate) struct AudioNodeGuard {
     principal: PrincipalId,
 }
 
+pub(crate) const MAX_AUDIO_CAS_CHUNK_BYTES: u32 = 256 * 1024;
+
+// Disk ranges do not run on the SSH executor. Bound blocking work even if a
+// rig pipelines reads or disconnects while a disk operation is outstanding.
+async fn audio_cas_io<T: Send + 'static>(
+    op: impl FnOnce() -> Result<T, VfsErrorKind> + Send + 'static,
+) -> Result<T, VfsErrorKind> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let slot = SLOTS.try_acquire().map_err(|_| VfsErrorKind::Io)?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        op()
+    }).await.map_err(|_| VfsErrorKind::Io)?
+}
+
+/// A single admitted CAS digest, with no filesystem descriptor or caller path.
+/// The connection in `rig` supplies standing on every read.
+pub(crate) struct AudioCasReadGuard {
+    rig: AudioNodeGuard,
+    hash: String,
+    path: std::path::PathBuf,
+    size: u64,
+}
+
+impl AudioCasReadGuard {
+    pub(crate) fn size(&self) -> u64 { self.size }
+
+    fn require_current_grant(&self) -> Result<(), VfsErrorKind> {
+        use kaijutsu_kernel::kernel_db::CasHashAuth;
+        self.rig.require_live_audio_cas()?;
+        let reader = self.rig.audio_cas_read(&self.hash).reader();
+        match self.rig.kernel.kernel_db.lock().authorize_cas_hash(self.hash.as_str(), &reader) {
+            Ok(CasHashAuth::Allowed) => Ok(()),
+            Ok(CasHashAuth::ArtifactDenied) => Err(VfsErrorKind::NotFound),
+            Ok(CasHashAuth::ReadsCasOff) => Err(VfsErrorKind::PermissionDenied),
+            Err(_) => Err(VfsErrorKind::Io),
+        }
+    }
+
+    pub(crate) async fn read(&self, offset: u64, length: u32) -> Result<Vec<u8>, VfsErrorKind> {
+        self.require_current_grant()?;
+        if !(1..=MAX_AUDIO_CAS_CHUNK_BYTES).contains(&length)
+            || offset.checked_add(u64::from(length)).is_none_or(|end| end > self.size)
+        {
+            return Err(VfsErrorKind::InvalidPath);
+        }
+        let cas = kaijutsu_kernel::vfs::CasFs::new(self.rig.kernel.kernel.cas().clone());
+        let path = self.path.clone();
+        let data = audio_cas_io(move || {
+            futures::executor::block_on(cas.read(&path, offset, length)).map_err(|e| e.kind())
+        }).await?;
+        self.require_current_grant()?;
+        if data.len() != length as usize {
+            return Err(VfsErrorKind::Io);
+        }
+        Ok(data)
+    }
+}
+
 impl AudioNodeGuard {
+    fn require_live_audio_cas(&self) -> Result<(), VfsErrorKind> {
+        if self.cancel_token().is_cancelled() || !is_live_rig(&self.reader(), &self.kernel.kernel_db, self.principal) {
+            return Err(VfsErrorKind::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    fn audio_cas_read<'a>(&self, hash: &'a str) -> kaijutsu_kernel::kernel_db::CasRead<'a> {
+        kaijutsu_kernel::kernel_db::CasRead {
+            requester: self.principal,
+            performer: self.principal,
+            context: None,
+            hash: Some(hash),
+            route: kaijutsu_kernel::kernel_db::CasReadRoute::RpcVfs,
+            owner_user_key: false,
+        }
+    }
+
     pub(crate) fn report_clock_estimate(
         self,
         ctx: ContextId,
@@ -2782,7 +2886,7 @@ mod tests {
         let caps: HashSet<_> = RPC_INVENTORY.iter().filter_map(|e| e.returns_capability).collect();
         assert_eq!(
             caps,
-            HashSet::from(["UiKernel", "Vfs", "Console", "Control", "Audio", "Video", "XrSession"])
+            HashSet::from(["UiKernel", "Vfs", "Console", "Control", "Audio", "AudioCasReader", "Video", "XrSession"])
         );
     }
 

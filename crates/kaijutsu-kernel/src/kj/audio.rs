@@ -107,8 +107,8 @@ enum AudioCommand {
         #[arg(long)]
         lookback_beats: Option<u32>,
     },
-    /// Protect recent MIDI or PCM in daemon RAM, then upload it to kernel CAS.
-    /// MIDI uploads a JSON history artifact; a `pcm:` source uploads an
+    /// Protect recent MIDI or PCM in daemon RAM for the kernel to pull into CAS.
+    /// MIDI yields a JSON history artifact; a `pcm:` source yields an
     /// original-rate `audio/wav` artifact with a manifest chunk. A node
     /// started with --hold-pcm-keep refuses PCM. PCM windows longer than the
     /// format allows in 16 MiB are refused, not truncated.
@@ -127,18 +127,20 @@ enum AudioCommand {
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=60))]
         seconds: u32,
     },
-    /// Keep the same moment from every retained source as one take: the
-    /// window `--last` long ending `--ago` before now, from every MIDI
-    /// source and PCM input of the connected nodes (or those named). Each
-    /// source's part lands in CAS in its original format; long PCM windows
-    /// are kept as consecutive parts. A manifest naming every part goes to
-    /// CAS (`application/vnd.kaijutsu.audio-snapshot+json`), and a pointer
-    /// block to this context. Name --node or --source, or pass --all for
-    /// every node and source. Snapshots and keeps are stored in the shared,
-    /// durable CAS, readable by any context that has the hash, and nothing
-    /// collects them. Reaches back as far as the nodes'
-    /// `[retention]` (default 10 min MIDI, 5 min audio); a source that holds
-    /// less is kept from its oldest retained moment.
+    /// Keep one time window from selected MIDI and PCM sources.
+    ///
+    /// The `--last` window ends `--ago` before now and is trimmed to retained
+    /// coverage. Long PCM windows are split into consecutive parts, up to 32
+    /// parts total. Name `--node` or `--source` to narrow the snapshot.
+    /// `--all` alone selects every connected node and retained source.
+    ///
+    /// The manifest lists stored `parts`, unresolved `pending` jobs, and
+    /// `skipped` entries with reasons. On success, the manifest is stored in
+    /// CAS (`application/vnd.kaijutsu.audio-snapshot+json`) and a pointer block
+    /// is written to this context. If nothing is stored or pending, the
+    /// command refuses without writing a manifest or pointer. Snapshots and
+    /// kept artifacts use shared CAS; reads by hash are subject to the
+    /// performer's `reads_cas` setting.
     Snapshot {
         /// Connected audio node, audio/<host>. Repeat for several.
         #[arg(long = "node")]
@@ -156,27 +158,29 @@ enum AudioCommand {
         /// This context, the only one the pointer block may go to (default).
         #[arg(long)]
         into: Option<String>,
-        /// Take every connected node and every retained source. Required when
-        /// neither --node nor --source narrows the snapshot.
+        /// Allow a snapshot without a `--node` or `--source` filter.
         #[arg(long)]
         all: bool,
     },
-    /// Read a keep job's state, publication hash, or last error. A job answers
-    /// only the actor or requester of the keep that started it.
+    /// Read a keep job's state, protection, publication hash, and last error.
+    /// Protection is `daemon-ram`, `kernel-cas`, `unconfirmed`, or `none`.
+    /// Only the job's actor or requester may read its status.
     KeepStatus {
-        /// Job UUID returned by keep.
+        /// Job UUID returned by keep or listed as pending in a snapshot.
         id: uuid::Uuid,
     },
-    /// Retry a failed upload without selecting a different retained window.
-    /// Only the keep's actor or requester may retry it.
+    /// Retry a failed pull of the same protected take.
+    /// Protocol and content validation failures are not retryable.
+    /// Only the job's actor or requester may retry it.
     KeepRetry {
-        /// Job UUID returned by keep.
+        /// Job UUID returned by keep or listed as pending in a snapshot.
         id: uuid::Uuid,
     },
-    /// Cancel a keep and release its protected material after acknowledgement.
-    /// Only the keep's actor or requester may cancel it.
+    /// Request cancellation of a keep. Cancellation may remain pending;
+    /// check with `kj audio keep-status '<id>'`. This does not undo CAS acceptance.
+    /// Only the job's actor or requester may cancel it.
     KeepCancel {
-        /// Job UUID returned by keep.
+        /// Job UUID returned by keep or listed as pending in a snapshot.
         id: uuid::Uuid,
     },
     /// Detect beats and downbeats in WAV, MP3, FLAC, or OGG audio.
@@ -1403,7 +1407,7 @@ mod tests {
         ].iter().map(|s| s.to_string()).collect();
         let refused = d.dispatch(&argv, &worker).await;
         assert!(refused.message().contains("not part of this context's work"), "{refused:?}");
-        // PCM is gated the same way, before peer selection or staging.
+        // PCM is gated the same way, before selecting a peer or reserving a job.
         let pcm_argv: Vec<String> = argv.iter().map(|a| if a == "24:0" { "pcm:bluebox:0".to_string() } else { a.clone() }).collect();
         let refused = d.dispatch(&pcm_argv, &worker).await;
         assert!(refused.message().contains("not part of this context's work"), "{refused:?}");

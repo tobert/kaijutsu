@@ -30,8 +30,9 @@ struct MidiProfileEntry {
 # ── Kernel -> audio daemon callbacks ───────────────────────────────────────
 
 interface AudioNodeCommands {
-  # Closed action set: inventory, keep, keep_status, keep_retry, keep_cancel,
-  # keep_release. `params` and `result` are JSON bytes.
+  # Closed action set: inventory, midi_window, keep, keep_status, keep_retry,
+  # keep_cancel, keep_release, keep_read. Parameters are JSON bytes. Results
+  # are JSON bytes except keep_read, which returns at most 256 KiB of raw data.
   request @0 (action :Text, params :Data) -> (result :Data);
 }
 
@@ -54,8 +55,16 @@ interface AudioWorld {
       -> (audio :Audio, kernelId :Data);
 }
 
+interface AudioCasReader {
+  # Bound to the calling audio connection and the digest admitted by openCas.
+  # A successful read returns exactly length bytes. Length is 1..256 KiB
+  # and the range must fit within the size reported at open.
+  read @0 (offset :UInt64, length :UInt32, trace :Common.TraceContext)
+      -> (data :Data, error :Common.VfsErrorKind);
+}
+
 interface Audio {
-  # Next free ordinal: 10.
+  # Next free ordinal: 11.
 
   ping @0 (trace :Common.TraceContext)
       -> (kernelId :Data, serverTimeNs :UInt64);
@@ -84,4 +93,10 @@ interface Audio {
 
   listMidiProfiles @9 (trace :Common.TraceContext)
       -> (profiles :List(MidiProfileEntry));
+
+  # Exact canonical CAS digest, not a path. On success the size and reader
+  # name one immutable object. The read decision is audited before opening;
+  # the reader checks live standing and grants on every continuation.
+  openCas @10 (hash :Text, trace :Common.TraceContext)
+      -> (reader :AudioCasReader, size :UInt64, error :Common.VfsErrorKind);
 }

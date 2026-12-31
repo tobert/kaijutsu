@@ -65,6 +65,8 @@ pub(crate) trait ActorSource: Send + 'static {
     fn current_status(&self) -> ConnectionStatus;
     /// Node model of the kernel's clock (`docs/time.md`).
     fn clock_handle(&self) -> KernelClockHandle;
+    /// Authenticated subscription identity to compare with the separate CAS dial.
+    fn prefetch_actor(&self) -> Option<AudioActorHandle> { None }
 }
 
 impl ActorSource for AudioActorHandle {
@@ -80,6 +82,8 @@ impl ActorSource for AudioActorHandle {
     fn clock_handle(&self) -> KernelClockHandle {
         AudioActorHandle::clock_handle(self)
     }
+
+    fn prefetch_actor(&self) -> Option<AudioActorHandle> { Some(self.clone()) }
 }
 
 // ── DjCtl — Bevy → DJ-thread control channel ────────────────────────────────
@@ -295,29 +299,14 @@ fn handle_due_clicks(
 /// the click-timer arm's clicks go through this SAME sink, "one app, one
 /// port."
 ///
-/// `prefetch`/`prefetch_rx` are the two halves of one
-/// [`super::prefetch::CasPrefetch`] — split apart (rather than folded into
-/// `sinks`) because only ONE task may ever drain a
-/// `tokio::mpsc::UnboundedReceiver`, and this loop's prefetch-outcome arm is
-/// that task; `prefetch` itself only ever needs to *send* (see that module's
-/// doc). `prefetch` is a BORROW, not owned: it holds its own separate
-/// multi-thread `tokio::runtime::Runtime`, and dropping a `Runtime` blocks
-/// the calling thread — tokio disallows that from within an async context
-/// (`Cannot drop a runtime in a context where blocking is not allowed`,
-/// found live running this loop's own tests). So `CasPrefetch::new()` is
-/// called by the SYNC caller ([`thread_main`]) before `rt.block_on` and
-/// dropped after it returns; this function only ever sees a reference. Both
-/// halves are held for the whole thread lifetime — unlike
-/// `events_rx`/`status_rx`, neither is ever swapped or cleared, so the
-/// prefetch-outcome `select!` arm needs no `Option`-guard/async-block idiom
-/// (see that arm's own comment for how this differs from the events arm's
-/// footgun).
+/// This loop is the only consumer of completed prefetches. It borrows the
+/// worker handle so cancellation and thread join happen outside the loop.
 async fn run_loop<H, F, M>(
     mut ctl_rx: mpsc::UnboundedReceiver<DjCtl<H>>,
     mut midi: M,
     sinks: DjSinks,
     prefetch: &CasPrefetch,
-    mut prefetch_rx: mpsc::UnboundedReceiver<PrefetchOutcome>,
+    mut prefetch_rx: mpsc::Receiver<PrefetchOutcome>,
     pulse_tx: crossbeam_channel::Sender<DjPulse>,
     mut record_effect: F,
 ) where
@@ -351,12 +340,8 @@ async fn run_loop<H, F, M>(
     // dispatch (`dispatch_render_cue`'s `Option<&SshConfig>` parameter)
     // exactly as the deleted `audio.rs`'s `conn.ssh_config.clone()` did.
     let mut ssh_config: Option<SshConfig> = None;
-    // Log/telemetry correlation only (`DjCtl::ActorReady`'s doc) — a genuine
-    // cross-generation guard on a prefetch outcome that started under a
-    // since-replaced actor doesn't exist yet, and isn't needed yet:
-    // `CasPrefetch` reconnects lazily per-dispatch `SshConfig` rather than
-    // holding a connection keyed to one actor generation.
-    let mut _generation: u64 = 0;
+    let mut prefetch_actor = None;
+    let mut prefetch_open = true;
     // The other half of the old `conn.connected` check
     // (`play_render_cues`/`drain_prefetch_results`'s `Some(conn) if
     // conn.connected`) — read from the status-watch arm's *level*, exactly
@@ -405,7 +390,7 @@ async fn run_loop<H, F, M>(
                         events_rx = Some(handle.subscribe_events());
                         status_rx = Some(handle.watch_status());
                         ssh_config = Some(cfg);
-                        _generation = new_generation;
+                        prefetch_actor = handle.prefetch_actor();
                         // Seed from the LEVEL (`ActorSource::current_status`'s
                         // doc): the watch marks its current value seen, so an
                         // actor already Connected at resubscribe time would
@@ -413,7 +398,12 @@ async fn run_loop<H, F, M>(
                         // race. The same read feeds the clock machine for
                         // consistency (idempotent when already Wallclock).
                         let status = handle.current_status();
-                        connected = matches!(status, ConnectionStatus::Connected { .. });
+                        let kernel = match &status {
+                            ConnectionStatus::Connected { kernel_id, .. } => Some(*kernel_id),
+                            _ => None,
+                        };
+                        connected = kernel.is_some();
+                        prefetch.reset_scope(prefetch_actor.clone(), kernel);
                         // A disconnect that lands between `watch_status` and
                         // this read is seen only here: the watch reports the
                         // change, but by then `connected` is already false and
@@ -518,7 +508,12 @@ async fn run_loop<H, F, M>(
                             midi.flush_all();
                             if let Some(audio) = &sinks.audio { audio.flush(); }
                         }
-                        connected = matches!(status, ConnectionStatus::Connected { .. });
+                        let kernel = match &status {
+                            ConnectionStatus::Connected { kernel_id, .. } => Some(*kernel_id),
+                            _ => None,
+                        };
+                        connected = kernel.is_some();
+                        prefetch.reset_scope(prefetch_actor.clone(), kernel);
                         for effect in handle_status_change(&mut core, &status, Instant::now()) {
                             record_effect(effect);
                         }
@@ -530,6 +525,7 @@ async fn run_loop<H, F, M>(
                         // a fresh `ActorReady` restores it.
                         status_rx = None;
                         connected = false;
+                        prefetch.reset_scope(None, None);
                         for effect in fallback_effects(core.on_disconnect(Instant::now())) { record_effect(effect); }
                         midi.flush_all();
                         if let Some(audio) = &sinks.audio { audio.flush(); }
@@ -608,24 +604,24 @@ async fn run_loop<H, F, M>(
                 autoconnect_done = midi.tick_autoconnect();
             }
 
-            // No `Option`-guard/async-block wrapper needed here (contrast
-            // the events/status arms above): `prefetch_rx` is owned outright
-            // for the thread's whole life, never swapped or cleared, and its
-            // paired `tx` half lives in `prefetch` (also owned for the whole
-            // loop) — so `.recv()` can never spuriously return `None` while
-            // this loop runs; a real `None` would mean `prefetch` itself was
-            // dropped, which only happens when this function has already
-            // returned.
-            outcome = prefetch_rx.recv() => {
+            outcome = prefetch_rx.recv(), if prefetch_open => {
                 if let Some(outcome) = outcome {
-                    handle_prefetch_outcome(
-                        outcome,
-                        Instant::now(),
-                        connected,
-                        ssh_config.as_ref(),
-                        sinks.audio.as_ref(),
-                        prefetch,
-                    );
+                    // A pending status change can precede this arm in time
+                    // even when select polls the outcome first.
+                    let status_changed = status_rx.as_ref().is_some_and(|rx| rx.has_changed().unwrap_or(true));
+                    if connected && !status_changed && prefetch.is_current(outcome.generation) {
+                        handle_prefetch_outcome(
+                            outcome,
+                            Instant::now(),
+                            connected,
+                            ssh_config.as_ref(),
+                            sinks.audio.as_ref(),
+                            prefetch,
+                        );
+                    }
+                } else {
+                    prefetch_open = false;
+                    warn!("CAS prefetch outcome channel closed");
                 }
             }
         }

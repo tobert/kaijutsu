@@ -972,12 +972,13 @@ fn w2_audio_rig_reads_config_without_ui_and_commits_capture() {
             host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         };
 
-        // KeyRole::Audio must stay strictly barred from kaijutsu-ui.
-        let mut ui_ssh = SshClient::new(cfg.clone());
-        let refused = ui_ssh.connect_subsystem(kaijutsu_types::SSH_UI_SUBSYSTEM).await;
-        let refused = refused.err().expect("KeyRole::Audio must be refused on kaijutsu-ui");
-        assert!(refused.is_permanent(), "redialing cannot fix a role refusal: {refused}");
-        assert!(matches!(refused, kaijutsu_client::SshError::SubsystemRefused { .. }), "{refused}");
+        for subsystem in [kaijutsu_types::SSH_UI_SUBSYSTEM, kaijutsu_types::SSH_SFTP_SUBSYSTEM] {
+            let mut ssh = SshClient::new(cfg.clone());
+            let refused = ssh.connect_subsystem(subsystem).await.err()
+                .unwrap_or_else(|| panic!("KeyRole::Audio must be refused on {subsystem}"));
+            assert!(refused.is_permanent(), "redialing cannot fix a role refusal: {refused}");
+            assert!(matches!(refused, kaijutsu_client::SshError::SubsystemRefused { .. }), "{refused}");
+        }
 
         // Connect directly over kaijutsu-audio.
         let audio_client = kaijutsu_client::connect_ssh_audio(cfg).await.unwrap();
@@ -1027,6 +1028,125 @@ fn w2_audio_rig_reads_config_without_ui_and_commits_capture() {
             ),
             "expected FacadeDenied without facade:commit_capture, got: {no_facade:?}"
         );
+    });
+}
+
+#[test]
+fn t5_audio_cas_reads_ranges_and_rechecks_grants_on_the_open_reader() {
+    use kaijutsu_cas::{ContentHash, ContentStore};
+    use kaijutsu_client::{RpcError, audio_rpc::MAX_AUDIO_CAS_CHUNK_BYTES};
+    use kaijutsu_kernel::kernel_db::{
+        ArtifactSourceKind, GrantMode, GrantScope, NewArtifactOrigin, PutArtifactParams, RetentionClass,
+    };
+    use kaijutsu_types::VfsErrorKind;
+
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let principal = rig.character("audio/example");
+        let (key, _) = rig.key(principal, KeyRole::Audio);
+        let (client, audio) = rig.try_audio(key).await.unwrap();
+        assert_eq!(client.whoami().await.unwrap().principal_id, principal);
+        let other = rig.character("audio/other");
+        let (other_key, _) = rig.key(other, KeyRole::Audio);
+        let (_other_client, other_audio) = rig.try_audio(other_key).await.unwrap();
+
+        let body: Vec<u8> = (0..MAX_AUDIO_CAS_CHUNK_BYTES + 17).map(|i| (i % 251) as u8).collect();
+        let hash = rig.server.kernel.cas().store(&body, "application/octet-stream").unwrap();
+        let (artifact, grant) = {
+            let db = rig.server.kernel_db.lock();
+            let (artifact, _) = db.create_artifact(PutArtifactParams {
+                artifact_id: None,
+                subject: "Private sample".into(),
+                filename: None,
+                retention_class: RetentionClass::SessionWork,
+                content_hash: hash.to_string(),
+                mime_type: "application/octet-stream".into(),
+                size_bytes: body.len() as i64,
+                note: None,
+                request_key: None,
+                origin: NewArtifactOrigin {
+                    actor_id: rig.owner,
+                    requester_id: rig.owner,
+                    context_id: Some(rig.console),
+                    block_key: None,
+                    turn_id: None,
+                    tool_call_key: None,
+                    source_kind: ArtifactSourceKind::Put,
+                    source_path: None,
+                },
+            }).unwrap();
+            let grant = db.create_artifact_grant(
+                &artifact.artifact_id, GrantMode::ThisRevision, 1, GrantScope::Context,
+                &format!("principal:{}", principal.to_hex()), rig.owner,
+            ).unwrap();
+            (artifact.artifact_id, grant.grant_id)
+        };
+
+        let missing = ContentHash::from_data(b"not stored");
+        for target in [&hash, &missing] {
+            assert!(matches!(other_audio.open_cas(target).await,
+                Err(RpcError::Vfs { kind: VfsErrorKind::NotFound, .. })));
+        }
+        let reader = audio.open_cas(&hash).await.unwrap();
+        let split = MAX_AUDIO_CAS_CHUNK_BYTES;
+        assert_eq!(reader.len(), body.len() as u64);
+        assert_eq!(reader.read(0, split).await.unwrap().as_slice(), &body[..split as usize]);
+        assert_eq!(reader.read(u64::from(split), 17).await.unwrap().as_slice(), &body[split as usize..]);
+        for (offset, len) in [(0, 0), (0, split + 1), (u64::MAX, 2), (reader.len() - 1, 2)] {
+            let verdict = reader.read(offset, len).await;
+            assert!(matches!(verdict, Err(RpcError::Vfs { kind: VfsErrorKind::InvalidPath, .. })), "{verdict:?}");
+        }
+        assert_eq!(rig.server.kernel_db.lock().revoke_artifact_grants(&artifact, Some(grant), None, None, rig.owner).unwrap(), 1);
+        assert!(matches!(reader.read(0, 1).await,
+            Err(RpcError::Vfs { kind: VfsErrorKind::NotFound, .. })), "revocation must affect a minted reader");
+
+        let rows = rig.server.kernel_db.lock().cas_reads(Some(principal), Some(hash.as_str()), 100).unwrap();
+        assert_eq!(rows.len(), 1, "audit one object open, not each range: {rows:?}");
+        assert!(rows[0].allowed && rows[0].requester == principal && rows[0].performer == principal);
+        assert_eq!(rows[0].context, None);
+    });
+}
+
+#[test]
+fn t5_audio_cas_requires_audit_reads_cas_and_current_key() {
+    use kaijutsu_cas::ContentStore;
+    use kaijutsu_client::RpcError;
+    use kaijutsu_types::VfsErrorKind;
+
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let principal = rig.character("audio/example");
+        let (key, fp) = rig.key(principal, KeyRole::Audio);
+        let (_client, audio) = rig.try_audio(key).await.unwrap();
+        let cas = rig.server.kernel.cas();
+        let hash = cas.store(b"one retained byte range", "application/octet-stream").unwrap();
+        let empty = cas.store(b"", "application/octet-stream").unwrap();
+        let reader = audio.open_cas(&hash).await.unwrap();
+        let empty_reader = audio.open_cas(&empty).await.unwrap();
+        assert!(empty_reader.is_empty());
+        assert!(matches!(empty_reader.read(0, 1).await,
+            Err(RpcError::Vfs { kind: VfsErrorKind::InvalidPath, .. })));
+        assert_eq!(reader.read(0, 3).await.unwrap().as_slice(), b"one");
+
+        rig.server.kernel_db.lock().set_character_reads_cas(principal, false).unwrap();
+        assert!(matches!(reader.read(0, 1).await,
+            Err(RpcError::Vfs { kind: VfsErrorKind::PermissionDenied, .. })));
+        assert!(matches!(audio.open_cas(&hash).await,
+            Err(RpcError::Vfs { kind: VfsErrorKind::PermissionDenied, .. })));
+        rig.server.kernel_db.lock().set_character_reads_cas(principal, true).unwrap();
+
+        let db = rusqlite::Connection::open(&rig.db_path).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_cas_read BEFORE INSERT ON cas_reads BEGIN SELECT RAISE(ABORT, 'injected record fault'); END;").unwrap();
+        assert!(matches!(audio.open_cas(&hash).await,
+            Err(RpcError::Vfs { kind: VfsErrorKind::Io, .. })), "an unrecorded open must not mint a reader");
+        assert_eq!(reader.read(0, 1).await.unwrap().as_slice(), b"o", "continuations do not insert audit rows");
+
+        let auth = AuthDb::open(&rig.auth_path).unwrap();
+        assert!(auth.set_key_role(&fp, KeyRole::Agent).unwrap());
+        assert!(matches!(reader.read(0, 1).await,
+            Err(RpcError::Vfs { kind: VfsErrorKind::PermissionDenied, .. })), "a minted reader must still check the key");
+        assert!(matches!(audio.open_cas(&hash).await,
+            Err(RpcError::Vfs { kind: VfsErrorKind::PermissionDenied, .. })));
     });
 }
 

@@ -325,10 +325,8 @@ pub(crate) fn handle_prefetch_outcome(
             ),
         },
         PrefetchKind::Warm { started } => match outcome.result {
-            // The XDG cache write already happened INSIDE the resolve
-            // (`CasResolver::resolve`/`fetch_verify_store` stores every
-            // verified fetch) — there is nothing left to do with `bytes`
-            // here but report that the warm landed.
+            // The worker already cached the verified bytes. A warm cue never
+            // sends a command to the scheduler.
             Ok(bytes) => tracing::info!(
                 "media warmed: {} bytes in {}ms",
                 bytes.len(),
@@ -459,6 +457,7 @@ mod tests {
         let (prefetch, _prefetch_rx) = CasPrefetch::new();
         let deadline = Instant::now();
         let outcome = PrefetchOutcome {
+            generation: 0,
             mime: "audio/wav".into(),
             hash: ContentHash::from_data(b"test-object"),
             kind: PrefetchKind::Audio { deadline, stamped: true },
@@ -488,6 +487,7 @@ mod tests {
         let (scheduler, rx) = audio_sched::test_handle();
         let (prefetch, _prefetch_rx) = CasPrefetch::new();
         let outcome = PrefetchOutcome {
+            generation: 0,
             mime: "audio/wav".into(),
             hash: ContentHash::from_data(b"test-object"),
             kind: PrefetchKind::Audio { deadline: Instant::now(), stamped: true },
@@ -506,6 +506,7 @@ mod tests {
         let (prefetch, _prefetch_rx) = CasPrefetch::new();
         let deadline = Instant::now() - (GRACE + Duration::from_millis(50));
         let outcome = PrefetchOutcome {
+            generation: 0,
             mime: "audio/wav".into(),
             hash: ContentHash::from_data(b"test-object"),
             kind: PrefetchKind::Audio { deadline, stamped: true },
@@ -525,6 +526,7 @@ mod tests {
         let (prefetch, _prefetch_rx) = CasPrefetch::new();
         let deadline = Instant::now() - Duration::from_secs(5);
         let outcome = PrefetchOutcome {
+            generation: 0,
             mime: "audio/wav".into(),
             hash: ContentHash::from_data(b"test-object"),
             kind: PrefetchKind::Audio { deadline, stamped: false },
@@ -546,6 +548,7 @@ mod tests {
         let (prefetch, _prefetch_rx) = CasPrefetch::new();
         let deadline = Instant::now() - (GRACE + Duration::from_millis(50));
         let outcome = PrefetchOutcome {
+            generation: 0,
             mime: "audio/wav".into(),
             hash: ContentHash::from_data(b"test-object"),
             kind: PrefetchKind::ClipMedia {
@@ -625,6 +628,7 @@ mod tests {
         let (scheduler, rx) = audio_sched::test_handle();
         let (prefetch, _prefetch_rx) = CasPrefetch::new();
         let outcome = PrefetchOutcome {
+            generation: 0,
             mime: PREPARE_MIME.into(),
             hash: ContentHash::from_data(b"warm-me"),
             kind: PrefetchKind::Warm { started: Instant::now() },
@@ -641,6 +645,7 @@ mod tests {
         let (scheduler, rx) = audio_sched::test_handle();
         let (prefetch, _prefetch_rx) = CasPrefetch::new();
         let outcome = PrefetchOutcome {
+            generation: 0,
             mime: PREPARE_MIME.into(),
             hash: ContentHash::from_data(b"warm-me"),
             kind: PrefetchKind::Warm { started: Instant::now() },
@@ -689,6 +694,7 @@ mod tests {
         let (prefetch, _prefetch_rx) = CasPrefetch::new();
         let deadline = Instant::now();
         let outcome = PrefetchOutcome {
+            generation: 0,
             mime: "audio/wav".into(),
             hash: ContentHash::from_data(b"test-object"),
             kind: PrefetchKind::ClipMedia {

@@ -18,7 +18,7 @@ key's live standing, when the subsystem is opened.
 | `kaijutsu-console` | `console.capnp` | A `user` key of a live root person | Console `kj`, `kj.person` asks, REPL, console assist, context MCP declaration |
 | `kaijutsu-control` | `control.capnp` | `user` keys, enrolled `agent` and `device` keys, and a live person's `device` key | Approval ledger queue and `decideAsk` (T4), `mcp-<owner>` session binding. `kj.person`, `--remember`, and held root drifts still require a live `user` key. |
 | `kaijutsu-kaishd` | `kaishd.capnp` | `kaishd` keys only | Confined shell execution, durable background ops, anchored file RPCs |
-| `kaijutsu-audio` | `audio.capnp` | An `audio` key whose principal is a live `audio/<host>` rig | Clock reports, PCM and MIDI routing, `AudioNodeCommands` |
+| `kaijutsu-audio` | `audio.capnp` | An `audio` key whose principal is a live `audio/<host>` rig | Clock reports, PCM and MIDI routing, `AudioNodeCommands`, and digest-bound CAS reads (`Audio.openCas`/`AudioCasReader`) |
 | `kaijutsu-video` | `video.capnp` | `video` and `user` keys | Reserved namespace for capture and display |
 | `kaijutsu-xr` | `xr.capnp` | `user` keys and enrolled `device` keys | Typed scene commands to a headset and `SceneState` queries |
 | `kaijutsu-surface` | `surface.capnp` | `user` keys and enrolled `device` keys | Typed control & telemetry for interactive surfaces (music-stand tablets, displays) via `kj surface` |
@@ -29,6 +29,15 @@ in `kj` rather than adding one RPC per admin verb; split only on real trust,
 cadence, or compatibility boundaries. Audio, video, and XR keep separate
 namespaces; align presentation with modeled clocks and timestamps rather than
 multiplexing their traffic into one protocol.
+
+Audio rigs stay barred from `sftp` and `kaijutsu-ui`. CAS prefetch uses the
+digest-bound, range-limited `Audio.openCas` / `AudioCasReader` capability
+(live rig and effective CAS grant checks before existence, one audit row per
+object, live recheck on each 1..256 KiB read, no fallback); captured takes
+travel the other way as `pull-v1` keep reads over `AudioNodeCommands`.
+`Audio.readAudioConfig` keeps its existing allowlist (audio config files and
+`/v/cas/**`). Android's Pocket Cue Monitor keeps its ordinary `user` key SFTP
+path.
 
 A client sends its protocol major when it binds, and the server refuses a
 different one. Schema changes follow [schema/README.md](../schema/README.md).

@@ -1958,6 +1958,34 @@ struct AudioImpl {
     gate: crate::rpc_admission::RpcGate,
 }
 
+struct AudioCasReaderImpl {
+    guard: crate::rpc_admission::AudioCasReadGuard,
+}
+
+impl audio_capnp::audio_cas_reader::Server for AudioCasReaderImpl {
+    fn read(
+        self: Rc<Self>,
+        params: audio_capnp::audio_cas_reader::ReadParams,
+        mut results: audio_capnp::audio_cas_reader::ReadResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let span = extract_rpc_trace(p.get_trace(), "read_audio_cas_range");
+        let (offset, length) = (p.get_offset(), p.get_length());
+        Promise::from_future(async move {
+            let read = self.guard.read(offset, length).await;
+            let mut out = results.get();
+            match read {
+                Ok(bytes) => {
+                    out.set_data(&bytes);
+                    out.set_error(VfsErrorKind::Ok);
+                }
+                Err(kind) => out.set_error(kaijutsu_wire::vfs_error_kind_to_wire(kind)),
+            }
+            Ok(())
+        }.instrument(span))
+    }
+}
+
 struct VideoImpl {
     gate: crate::rpc_admission::RpcGate,
 }
@@ -4865,13 +4893,17 @@ impl audio_capnp::audio::Server for AudioImpl {
                 let keep_rx_open = tx;
                 tokio::task::spawn_local(async move {
                     loop {
-                        let request = tokio::select! {
+                        let mut request = tokio::select! {
                             _ = conn_cancel.cancelled() => break,
                             maybe = rx.recv() => match maybe {
                                 Some(request) => request,
                                 None => break,
                             },
                         };
+                        let keep_read = request.action == "keep_read";
+                        if keep_read && request.reply.is_closed() {
+                            continue;
+                        }
                         let standing_ok = crate::rpc_admission::is_live_rig(&reader, &kernel_db, principal);
                         if !standing_ok {
                             let _ = request
@@ -4886,8 +4918,23 @@ impl audio_capnp::audio::Server for AudioImpl {
                             p.set_action(&request.action);
                             p.set_params(&request.params);
                         }
-                        let result = match tokio::time::timeout(FORWARD_TIMEOUT, req.send().promise).await {
+                        let forwarded = tokio::select! {
+                            biased;
+                            _ = conn_cancel.cancelled() => break,
+                            _ = request.reply.closed(), if keep_read => continue,
+                            result = tokio::time::timeout(FORWARD_TIMEOUT, req.send().promise) => result,
+                        };
+                        if !crate::rpc_admission::is_live_rig(&reader, &kernel_db, principal) {
+                            let _ = request.reply.send(Err("audio node standing revoked".into()));
+                            disconnect.cancel("audio node standing revoked");
+                            break;
+                        }
+                        const MAX_KEEP_READ_REPLY_BYTES: usize = 256 * 1024;
+                        let result = match forwarded {
                             Ok(Ok(response)) => match response.get().and_then(|r| r.get_result()) {
+                                Ok(data) if keep_read && data.len() > MAX_KEEP_READ_REPLY_BYTES => {
+                                    Err("audio keep_read reply exceeds 256 KiB".into())
+                                }
                                 Ok(data) => Ok(data.to_vec()),
                                 Err(e) => Err(format!("capnp read error: {e}")),
                             },
@@ -5028,6 +5075,30 @@ impl audio_capnp::audio::Server for AudioImpl {
             let _ = key;
         });
         Promise::ok(())
+    }
+
+    fn open_cas(
+        self: Rc<Self>,
+        params: audio_capnp::audio::OpenCasParams,
+        mut results: audio_capnp::audio::OpenCasResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let span = extract_rpc_trace(p.get_trace(), "open_audio_cas");
+        let hash = pry!(p.get_hash()).to_str().ok()
+            .filter(|hash| hash.len() == 32).unwrap_or_default().to_owned();
+        Promise::from_future(async move {
+            let open = self.gate.open_audio_cas(&hash).await;
+            let mut out = results.get();
+            match open {
+                Ok(guard) => {
+                    out.set_size(guard.size());
+                    out.set_reader(capnp_rpc::new_client(AudioCasReaderImpl { guard }));
+                    out.set_error(VfsErrorKind::Ok);
+                }
+                Err(kind) => out.set_error(kaijutsu_wire::vfs_error_kind_to_wire(kind)),
+            }
+            Ok(())
+        }.instrument(span))
     }
 
     fn read_audio_config(

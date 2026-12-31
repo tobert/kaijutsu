@@ -1982,3 +1982,34 @@ message and identities before the gate can allow a commit.
 
 See `docs/kaishd.md`, “Guarded commits”, for the supported command, repository
 limits and upgrade order.
+
+## Pull-based audio transfers (December 31)
+
+The audio role could not save retained MIDI/PCM, publish snapshots, or fetch
+CAS-backed clips without broad SFTP. Rather than widen that role, both
+directions now use bounded transfers over `kaijutsu-audio`.
+
+- **CAS prefetch:** `Audio.openCas` / `AudioCasReader` is digest-bound and
+  range-limited, checks live rig standing and effective CAS grants before
+  size, audits once per object, and rechecks each range. Prefetch runs
+  off-clock with bounded, ordered queues; backpressure parks the worker, not
+  the DJ. A warm cache hit serves local bytes without rechecking server
+  grants, so later grant changes do not retract cached bytes; the
+  endpoint/kernel/principal namespace is the reuse boundary.
+- **Pulled takes and partial snapshots:** `kj audio keep` and snapshot use
+  typed `pull-v1`: the daemon encodes an immutable in-RAM take, the kernel
+  pulls checked `keep_read` chunks, verifies content, commits to CAS, then
+  releases idempotently. `keep-status` reports protection explicitly; only a
+  failed pull with a protected preflight and valid reply/content retries,
+  while malformed or validation failures quarantine. Partial snapshot
+  manifests keep `parts`, `pending` jobs, and `skipped` reasons.
+- **Pressure, rollout, and evidence:** Concurrent full-artifact pulls are
+  capped; slot waits defer rather than fail, and chunk/pull deadlines bound a
+  stalled daemon. Ordered daemon commands keep health and shutdown live off
+  the audio callback and beat path. `pull-v1` and `openCas` need matched
+  kernel/server/`audiod`; old staging requests and missing `pull-v1`/`openCas`
+  fail loud; inline paths and Android's user-key Pocket Cue Monitor are
+  unchanged. Synthetic loopback entry points are the ignored Linux
+  ephemeral-SSH `audio_role_e2e` tests in `kaijutsu-audio-runtime`; they
+  exercise synthetic histories, keeps, snapshots, and cold CAS clip
+  scheduling without hardware or live playback proof.

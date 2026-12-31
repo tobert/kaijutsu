@@ -357,7 +357,7 @@ fn full_audiod_shape_connect_disconnect_does_not_leak_eventpoll_fds() {
             let (audio, _) = client.bind_audio().await.expect("bind_audio");
             let node = "audio/fd-leak";
             let config = kaijutsu_client::PeerConfig { nick: node.into(), instance: format!("cycle-{i}") };
-            audio.attach_audio_node(&config, std::sync::mpsc::channel().0).await.expect("attach_audio_node");
+            audio.attach_audio_node(&config, tokio::sync::mpsc::channel(1).0).await.expect("attach_audio_node");
             audio
                 .report_midi_presence("fd-leak-test-device", true, "alsa", &[], 1, "test-host")
                 .await

@@ -23,6 +23,9 @@ mod pcm_in;
 pub use runtime::{Engine, Options};
 pub use takes::CaptureControl;
 
+#[cfg(all(test, target_os = "linux"))]
+mod audio_role_e2e;
+
 #[cfg(test)]
 mod tests {
     #[test]
