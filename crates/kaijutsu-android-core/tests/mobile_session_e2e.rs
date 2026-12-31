@@ -104,6 +104,8 @@ fn mobile_session_roundtrip_tofu_suspend_and_resume() {
         cas_cache_dir: Some(temp.path().join("cas-cache").display().to_string()),
         pinned_fingerprint: None,
         insecure: false,
+        surface_instance: None,
+        surface_label: None,
     })
     .expect("spawn MobileSession");
 
@@ -220,6 +222,8 @@ fn pocket_audio_monitor_receives_live_cues_and_resolves_cas_clips() {
         cas_cache_dir: Some(cas_cache_dir.display().to_string()),
         pinned_fingerprint: None,
         insecure: false,
+        surface_instance: Some("test-stand-1".into()),
+        surface_label: Some("Test Stand Tablet".into()),
     })
     .expect("spawn MobileSession");
 

@@ -82,6 +82,7 @@ import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -127,6 +128,7 @@ import dev.kaijutsu.android.core.StandChartItem
 import dev.kaijutsu.android.core.StandDisplayCapabilities
 import dev.kaijutsu.android.core.StandDisplayController
 import dev.kaijutsu.android.core.StandDisplayPolicy
+import dev.kaijutsu.android.core.StandLiveSnapshot
 import dev.kaijutsu.android.core.StandReadingMode
 import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.StandState
@@ -189,6 +191,15 @@ fun StandScreen(
     standReadingMode: StandReadingMode = StandReadingMode.Color,
     standBrightnessMode: StandBrightnessMode = StandBrightnessMode.Auto,
     standDisplayCapabilities: StandDisplayCapabilities = StandDisplayCapabilities(),
+    remoteMicArmed: Boolean = false,
+    onRemoteMicArmedChange: (Boolean) -> Unit = {},
+    surfaceCueText: String? = null,
+    onDismissSurfaceCue: () -> Unit = {},
+    remotePageSignal: Pair<Long, String>? = null,
+    remoteVoiceSignal: Pair<Long, String?>? = null,
+    remotePinSignal: Pair<Long, Boolean>? = null,
+    remoteChartSignal: Pair<Long, String?>? = null,
+    onStandLiveSnapshot: (StandLiveSnapshot) -> Unit = {},
     pedalNextSignal: Long = 0L,
     pedalPrevSignal: Long = 0L,
     onStaffScaleChange: (Int) -> Unit = {},
@@ -261,6 +272,8 @@ fun StandScreen(
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             StandDisplayController.clearWindowBrightness(activity)
             StandDisplayController.restoreReadingMode(ctx, readingBaseline)
+            // Safety invariant: leaving Stand Mode always disarms remote mic immediately.
+            onRemoteMicArmedChange(false)
         }
     }
     LaunchedEffect(standBrightnessMode) {
@@ -344,6 +357,62 @@ fun StandScreen(
         }
     }
 
+    // Remote kaijutsu-surface directives (only active while StandScreen is composed).
+    LaunchedEffect(remotePageSignal) {
+        val action = remotePageSignal?.second ?: return@LaunchedEffect
+        val maxPage = (totalPages - 1).coerceAtLeast(0)
+        currentPage = when {
+            action == "next" -> (currentPage + 1).coerceAtMost(maxPage)
+            action == "prev" -> (currentPage - 1).coerceAtLeast(0)
+            else -> ((action.toIntOrNull() ?: 1) - 1).coerceIn(0, maxPage)
+        }
+    }
+    LaunchedEffect(remoteVoiceSignal) {
+        val sig = remoteVoiceSignal ?: return@LaunchedEffect
+        selectedVoiceId = sig.second?.takeIf { it.isNotBlank() }
+        currentPage = 0
+    }
+    LaunchedEffect(remotePinSignal) {
+        val sig = remotePinSignal ?: return@LaunchedEffect
+        pinnedKey = if (sig.second) selection.active?.key else null
+        dismissedPendingKey = null
+    }
+    LaunchedEffect(remoteChartSignal) {
+        val sig = remoteChartSignal ?: return@LaunchedEffect
+        val targetKey = sig.second
+        if (targetKey.isNullOrBlank() || targetKey.equals("latest", ignoreCase = true)) {
+            pinnedKey = null
+        } else {
+            pinnedKey = targetKey
+        }
+        dismissedPendingKey = null
+        currentPage = 0
+    }
+
+    // Report live stand state upward for kaijutsu-surface telemetry.
+    val latestReportLive by rememberUpdatedState(onStandLiveSnapshot)
+    LaunchedEffect(
+        subMode,
+        selection.active?.key,
+        selection.active?.visual?.displayTitle,
+        selectedVoiceId,
+        currentPage,
+        totalPages,
+        pinnedKey,
+    ) {
+        latestReportLive(
+            StandLiveSnapshot(
+                subMode = if (subMode == StandSubMode.Watch) "watch" else "music",
+                activeChartKey = selection.active?.key,
+                activeChartTitle = selection.active?.visual?.displayTitle,
+                activePart = selectedVoiceId,
+                currentPage = if (totalPages > 0) currentPage + 1 else 0,
+                totalPages = totalPages,
+                pinned = pinnedKey != null,
+            ),
+        )
+    }
+
     // Smooth 60 fps A/V-compensated beat interpolation (single steady loop,
     // no cancellation/flicker when 1.5 s snapshots refresh).
     var visualBeat by remember { mutableDoubleStateOf(0.0) }
@@ -406,6 +475,44 @@ fun StandScreen(
         }
 
         Column(modifier = Modifier.fillMaxSize()) {
+            // 0. OPTIONAL CONDUCTOR CUE BANNER (from `kj surface cue`, 1-tap dismissible)
+            if (!surfaceCueText.isNullOrBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    tonalElevation = 4.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onDismissSurfaceCue() },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = surfaceCueText,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = onDismissSurfaceCue,
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Dismiss cue",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
             // 1. TOP EYE-LEVEL CANVAS (~82–86% of vertical pixels; zero top logo/app bar!)
             Row(
                 modifier = Modifier
@@ -638,6 +745,31 @@ fun StandScreen(
                             }
                         }
 
+                        // Visible tally when remote mic opt-in is armed (1-tap disarms immediately)
+                        if (remoteMicArmed) {
+                            FilterChip(
+                                selected = true,
+                                onClick = {
+                                    if (isRecordingClip) onStopClipRecording()
+                                    onRemoteMicArmedChange(false)
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Mic,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = if (isRecordingClip) "Remote REC" else "Mic armed",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                },
+                            )
+                        }
+
                         // Quiet local audio/TTS (distinct from Interrupt turn)
                         if (isSpeaking || isAudioPlaying) {
                             FilledTonalButton(
@@ -815,6 +947,8 @@ fun StandScreen(
                 standReadingMode = standReadingMode,
                 standBrightnessMode = standBrightnessMode,
                 standDisplayCapabilities = standDisplayCapabilities,
+                remoteMicArmed = remoteMicArmed,
+                onRemoteMicArmedChange = onRemoteMicArmedChange,
                 onStandReadingModeChange = onStandReadingModeChange,
                 onStandBrightnessModeChange = onStandBrightnessModeChange,
                 onManualNudgeChange = onManualNudgeChange,
@@ -1696,6 +1830,8 @@ private fun AvSyncTelemetrySheet(
     standReadingMode: StandReadingMode,
     standBrightnessMode: StandBrightnessMode,
     standDisplayCapabilities: StandDisplayCapabilities,
+    remoteMicArmed: Boolean,
+    onRemoteMicArmedChange: (Boolean) -> Unit,
     onStandReadingModeChange: (StandReadingMode) -> Unit,
     onStandBrightnessModeChange: (StandBrightnessMode) -> Unit,
     onManualNudgeChange: (Long) -> Unit,
@@ -1772,6 +1908,25 @@ private fun AvSyncTelemetrySheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+                HorizontalDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Allow remote mic (Stand Mode)", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = "Lets agents trigger CAS clip capture while in Stand Mode. Disarms automatically if you leave Stand Mode.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = remoteMicArmed,
+                        onCheckedChange = onRemoteMicArmedChange,
+                    )
                 }
             }
         }

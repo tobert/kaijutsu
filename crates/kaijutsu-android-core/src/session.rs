@@ -15,7 +15,7 @@ use kaijutsu_client::{
 };
 use kaijutsu_types::{
     AskFilter, AskVerdict, BlockId, BlockKind, BlockQuery, BlockSnapshot, ContextId, PrincipalId,
-    Remember, RememberScope, Role,
+    Remember, RememberScope, Role, SurfaceCommandReply, SurfaceState,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,7 @@ use crate::projection::{
     FreshReplyTracker, MobileAskDetail, MobileAskRow, MobileBlock, MobileContextSummary,
     MobileTranscriptProjector, project_ask_detail, project_ask_summary, project_contexts,
 };
+use crate::surface::{IncomingSurfaceCommand, MobileSurfaceController, spawn_surface_thread};
 
 fn default_ssh_port() -> u16 {
     2222
@@ -57,6 +58,12 @@ pub struct MobileConnectConfig {
     /// Testing only: accept any host key.
     #[serde(default)]
     pub insecure: bool,
+    /// Optional stable device instance ID reported on `kaijutsu-surface`.
+    #[serde(default)]
+    pub surface_instance: Option<String>,
+    /// Optional human-readable device label reported on `kaijutsu-surface`.
+    #[serde(default)]
+    pub surface_label: Option<String>,
 }
 
 impl MobileConnectConfig {
@@ -253,10 +260,13 @@ pub struct MobileSession {
     inner: Arc<Mutex<SessionInner>>,
     audio: Arc<MobileAudioController>,
     audio_task: tokio::task::JoinHandle<()>,
+    surface: Arc<MobileSurfaceController>,
+    _surface_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for MobileSession {
     fn drop(&mut self) {
+        self.surface.shutdown();
         self.audio.shutdown();
         self.audio_task.abort();
     }
@@ -273,7 +283,7 @@ impl MobileSession {
             .build()
             .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
         let instance = format!("android-{}", Uuid::now_v7());
-        let actor = spawn_actor_thread(ssh_config.clone(), None, instance, false)
+        let actor = spawn_actor_thread(ssh_config.clone(), None, instance.clone(), false)
             .map_err(|e| format!("failed to spawn rpc actor thread: {e}"))?;
         let cas_cache_dir = config
             .cas_cache_dir
@@ -282,15 +292,50 @@ impl MobileSession {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("kaijutsu-android-cas"));
-        let audio = MobileAudioController::new(ssh_config, cas_cache_dir);
+        let audio = MobileAudioController::new(ssh_config.clone(), cas_cache_dir);
         let audio_task = spawn_monitor_loop(rt.handle(), actor.clone(), audio.clone());
+        let surface = MobileSurfaceController::new(SurfaceState::default());
+        let surface_instance = config
+            .surface_instance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(instance);
+        let surface_label = config
+            .surface_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "Android".to_string());
+        let surface_thread =
+            spawn_surface_thread(ssh_config, surface_instance, surface_label, surface.clone()).ok();
         Ok(Self {
             rt,
             actor,
             inner: Arc::new(Mutex::new(SessionInner::default())),
             audio,
             audio_task,
+            surface,
+            _surface_thread: surface_thread,
         })
+    }
+
+    pub fn update_surface_state(&self, state: SurfaceState) {
+        self.surface.update_state(state);
+    }
+
+    pub fn set_surface_aliases(&self, aliases: Vec<String>) {
+        self.surface.set_aliases(aliases);
+    }
+
+    pub fn poll_surface_command(&self, timeout_ms: u64) -> Option<IncomingSurfaceCommand> {
+        self.surface.poll_command(timeout_ms)
+    }
+
+    pub fn reply_surface_command(&self, cue_id: &str, reply: SurfaceCommandReply) -> bool {
+        self.surface.reply_command(cue_id, reply)
     }
 
     /// Current connection status snapshot (non-blocking).
@@ -359,6 +404,7 @@ impl MobileSession {
 
     /// Park the SSH connection cleanly when Android backgrounds the app.
     pub fn suspend(&self) -> Result<(), String> {
+        self.surface.set_suspended(true);
         self.audio.push_flush();
         self.rt
             .block_on(self.actor.suspend())
@@ -831,6 +877,7 @@ impl MobileSession {
 
     /// Resume a suspended actor (or cancel cooldown) when Android foregrounds.
     pub fn resume(&self) -> Result<(), String> {
+        self.surface.set_suspended(false);
         self.rt
             .block_on(self.actor.resume())
             .map_err(|e| e.to_string())
@@ -838,6 +885,7 @@ impl MobileSession {
 
     /// Drop any live/wedged socket and redial immediately (network handoff).
     pub fn reconnect_now(&self) -> Result<(), String> {
+        self.surface.wake_reconnect();
         self.rt
             .block_on(self.actor.reconnect_now())
             .map_err(|e| e.to_string())

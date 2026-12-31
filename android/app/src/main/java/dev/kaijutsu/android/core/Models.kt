@@ -20,6 +20,8 @@ data class MobileConnectConfig(
     @SerialName("cas_cache_dir") val casCacheDir: String? = null,
     @SerialName("pinned_fingerprint") val pinnedFingerprint: String? = null,
     val insecure: Boolean = false,
+    @SerialName("surface_instance") val surfaceInstance: String? = null,
+    @SerialName("surface_label") val surfaceLabel: String? = null,
 )
 
 @Serializable
@@ -230,3 +232,51 @@ sealed interface DraftPhaseUi {
         val successorLabel: String?,
     ) : DraftPhaseUi
 }
+
+/**
+ * Live read-only surface telemetry snapshot matching `kaijutsu_types::SurfaceState`.
+ */
+@Serializable
+data class SurfaceStateWire(
+    val mode: String = "chat",
+    @SerialName("context_id") val contextId: String? = null,
+    @SerialName("context_label") val contextLabel: String? = null,
+    @SerialName("active_chart_key") val activeChartKey: String? = null,
+    @SerialName("active_chart_title") val activeChartTitle: String? = null,
+    @SerialName("active_part") val activePart: String? = null,
+    @SerialName("current_page") val currentPage: Int = 0,
+    @SerialName("total_pages") val totalPages: Int = 0,
+    val pinned: Boolean = false,
+    @SerialName("staff_scale_pct") val staffScalePct: Int = 105,
+    @SerialName("reading_mode") val readingMode: String = "off",
+    @SerialName("brightness_mode") val brightnessMode: String = "auto",
+    @SerialName("audio_monitor_enabled") val audioMonitorEnabled: Boolean = false,
+    @SerialName("remote_mic_armed") val remoteMicArmed: Boolean = false,
+    val recording: Boolean = false,
+    @SerialName("battery_pct") val batteryPct: Int = -1,
+    val charging: Boolean = false,
+    @SerialName("display_hz") val displayHz: Int = 60,
+)
+
+@Serializable
+data class SurfaceOutcomeWire(
+    val kind: String,
+    val detail: String? = null,
+)
+
+@Serializable
+data class SurfaceCommandReplyWire(
+    val outcome: SurfaceOutcomeWire,
+    val state: SurfaceStateWire? = null,
+)
+
+/** Live Stand Mode snapshot bubbled up from StandScreen to MainActivity for surface telemetry. */
+data class StandLiveSnapshot(
+    val subMode: String = "music",
+    val activeChartKey: String? = null,
+    val activeChartTitle: String? = null,
+    val activePart: String? = null,
+    val currentPage: Int = 0,
+    val totalPages: Int = 0,
+    val pinned: Boolean = false,
+)

@@ -92,4 +92,8 @@ object NativeBridge {
         underrunCount: Long,
     ): String
     external fun standTelemetry(handle: Long, device: String, mode: String): String
+    external fun updateSurfaceState(handle: Long, stateJson: String): String
+    external fun setSurfaceAliases(handle: Long, aliasesJson: String): String
+    external fun pollSurfaceCommand(handle: Long, timeoutMs: Long): String
+    external fun replySurfaceCommand(handle: Long, cueId: String, replyJson: String): String
 }

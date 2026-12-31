@@ -67,6 +67,7 @@ import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
 import dev.kaijutsu.android.core.StandBrightnessMode
 import dev.kaijutsu.android.core.StandDisplayCapabilities
+import dev.kaijutsu.android.core.StandLiveSnapshot
 import dev.kaijutsu.android.core.StandReadingMode
 import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.TailscaleStatus
@@ -137,6 +138,15 @@ fun KaijutsuApp(
     standReadingMode: StandReadingMode = StandReadingMode.Color,
     standBrightnessMode: StandBrightnessMode = StandBrightnessMode.Auto,
     standDisplayCapabilities: StandDisplayCapabilities = StandDisplayCapabilities(),
+    remoteMicArmed: Boolean = false,
+    onRemoteMicArmedChange: (Boolean) -> Unit = {},
+    surfaceCueText: String? = null,
+    onDismissSurfaceCue: () -> Unit = {},
+    remotePageSignal: Pair<Long, String>? = null,
+    remoteVoiceSignal: Pair<Long, String?>? = null,
+    remotePinSignal: Pair<Long, Boolean>? = null,
+    remoteChartSignal: Pair<Long, String?>? = null,
+    onStandLiveSnapshot: (StandLiveSnapshot) -> Unit = {},
     pedalNextSignal: Long = 0L,
     pedalPrevSignal: Long = 0L,
     publicKeyOpenssh: String?,
@@ -417,6 +427,15 @@ fun KaijutsuApp(
                         standReadingMode = standReadingMode,
                         standBrightnessMode = standBrightnessMode,
                         standDisplayCapabilities = standDisplayCapabilities,
+                        remoteMicArmed = remoteMicArmed,
+                        onRemoteMicArmedChange = onRemoteMicArmedChange,
+                        surfaceCueText = surfaceCueText,
+                        onDismissSurfaceCue = onDismissSurfaceCue,
+                        remotePageSignal = remotePageSignal,
+                        remoteVoiceSignal = remoteVoiceSignal,
+                        remotePinSignal = remotePinSignal,
+                        remoteChartSignal = remoteChartSignal,
+                        onStandLiveSnapshot = onStandLiveSnapshot,
                         pedalNextSignal = pedalNextSignal,
                         pedalPrevSignal = pedalPrevSignal,
                         onStaffScaleChange = onStaffScaleChange,

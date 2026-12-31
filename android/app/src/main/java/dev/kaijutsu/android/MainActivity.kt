@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -61,9 +62,13 @@ import dev.kaijutsu.android.core.ServerProfileStore
 import dev.kaijutsu.android.core.StandBrightnessMode
 import dev.kaijutsu.android.core.StandDisplayCapabilities
 import dev.kaijutsu.android.core.StandDisplayController
+import dev.kaijutsu.android.core.StandLiveSnapshot
 import dev.kaijutsu.android.core.StandReadingMode
 import dev.kaijutsu.android.core.StandReadingState
 import dev.kaijutsu.android.core.StandState
+import dev.kaijutsu.android.core.SurfaceCommandReplyWire
+import dev.kaijutsu.android.core.SurfaceOutcomeWire
+import dev.kaijutsu.android.core.SurfaceStateWire
 import dev.kaijutsu.android.core.TailscaleDetector
 import dev.kaijutsu.android.core.TailscaleStatus
 import dev.kaijutsu.android.core.loadAndDownscaleImage
@@ -123,6 +128,9 @@ class MainActivity : ComponentActivity() {
     private var listenJob: Job? = null
     private var pollJob: Job? = null
     private var audioPollJob: Job? = null
+    private var surfacePollJob: Job? = null
+    private var surfaceCueJob: Job? = null
+    private var remoteRecordTimeoutJob: Job? = null
 
     private val sessionHandle = AtomicLong(0L)
     private val sessionMutex = Mutex()
@@ -173,6 +181,14 @@ class MainActivity : ComponentActivity() {
     private var standReadingMode by mutableStateOf(StandReadingMode.Color)
     private var standBrightnessMode by mutableStateOf(StandBrightnessMode.Auto)
     private var standDisplayCapabilities by mutableStateOf(StandDisplayCapabilities())
+    private var remoteMicArmed by mutableStateOf(false)
+    private var surfaceCueText by mutableStateOf<String?>(null)
+    private var remotePageSignal by mutableStateOf<Pair<Long, String>?>(null)
+    private var remoteVoiceSignal by mutableStateOf<Pair<Long, String?>?>(null)
+    private var remotePinSignal by mutableStateOf<Pair<Long, Boolean>?>(null)
+    private var remoteChartSignal by mutableStateOf<Pair<Long, String?>?>(null)
+    private var remoteSignalSeq = 0L
+    private var standLiveSnapshot = StandLiveSnapshot()
     private var manualNudgeMs by mutableLongStateOf(0L)
     private var pedalNextSignal by mutableLongStateOf(0L)
     private var pedalPrevSignal by mutableLongStateOf(0L)
@@ -240,6 +256,9 @@ class MainActivity : ComponentActivity() {
     private val appLifecycleObserver = object : DefaultLifecycleObserver {
         override fun onStop(owner: LifecycleOwner) {
             isForegrounded.set(false)
+            remoteMicArmed = false
+            remoteRecordTimeoutJob?.cancel()
+            pushSurfaceState()
             // Invariant: mic always closes on backgrounding, preserving any partial draft or staged clip visibly.
             closeMicPreservingDraft()
             audioClipRecorder.stop()
@@ -420,12 +439,16 @@ class MainActivity : ComponentActivity() {
                     selectedTab = selectedTab,
                     onSelectTab = { tab ->
                         selectedTab = tab
+                        if (tab != RootTab.Stand && remoteMicArmed) {
+                            remoteMicArmed = false
+                        }
                         if (tab == RootTab.Chat || tab == RootTab.Stand) {
                             prefs.edit().putString("last_tab", if (tab == RootTab.Stand) "stand" else "chat").apply()
                         }
                         if (tab == RootTab.Contexts) {
                             refreshContexts()
                         }
+                        pushSurfaceState()
                     },
                     showPairingSheet = showPairingSheet,
                     onShowPairingSheetChange = { open ->
@@ -488,6 +511,27 @@ class MainActivity : ComponentActivity() {
                     standReadingMode = standReadingMode,
                     standBrightnessMode = standBrightnessMode,
                     standDisplayCapabilities = standDisplayCapabilities,
+                    remoteMicArmed = remoteMicArmed,
+                    onRemoteMicArmedChange = { armed ->
+                        remoteMicArmed = armed
+                        if (!armed) {
+                            remoteRecordTimeoutJob?.cancel()
+                        }
+                        pushSurfaceState()
+                    },
+                    surfaceCueText = surfaceCueText,
+                    onDismissSurfaceCue = {
+                        surfaceCueJob?.cancel()
+                        surfaceCueText = null
+                    },
+                    remotePageSignal = remotePageSignal,
+                    remoteVoiceSignal = remoteVoiceSignal,
+                    remotePinSignal = remotePinSignal,
+                    remoteChartSignal = remoteChartSignal,
+                    onStandLiveSnapshot = { snap ->
+                        standLiveSnapshot = snap
+                        pushSurfaceState()
+                    },
                     pedalNextSignal = pedalNextSignal,
                     pedalPrevSignal = pedalPrevSignal,
                     publicKeyOpenssh = publicKeyOpenssh,
@@ -614,10 +658,12 @@ class MainActivity : ComponentActivity() {
                     onStandReadingModeChange = { nextMode ->
                         standReadingMode = nextMode
                         prefs.edit().putString("stand_reading_mode", nextMode.prefValue).apply()
+                        pushSurfaceState()
                     },
                     onStandBrightnessModeChange = { nextBrightness ->
                         standBrightnessMode = nextBrightness
                         prefs.edit().putString("stand_brightness_mode", nextBrightness.prefValue).apply()
+                        pushSurfaceState()
                     },
                     onManualNudgeChange = { nextNudge ->
                         val clamped = nextNudge.coerceIn(-120L, 120L)
@@ -729,6 +775,9 @@ class MainActivity : ComponentActivity() {
         isForegrounded.set(false)
         pollJob?.cancel()
         audioPollJob?.cancel()
+        surfacePollJob?.cancel()
+        surfaceCueJob?.cancel()
+        remoteRecordTimeoutJob?.cancel()
         listenJob?.cancel()
         audioClipRecorder.shutdown()
         usbMidiManager.shutdown()
@@ -1294,8 +1343,11 @@ class MainActivity : ComponentActivity() {
                 pollJob = null
                 audioPollJob?.cancelAndJoin()
                 audioPollJob = null
+                surfacePollJob?.cancelAndJoin()
+                surfacePollJob = null
                 audioMonitorPlayer.stopImmediately()
 
+                val fpSuffix = fingerprint?.removePrefix("SHA256:")?.take(6) ?: "dev"
                 val cfg = MobileConnectConfig(
                     host = host,
                     port = port,
@@ -1304,6 +1356,8 @@ class MainActivity : ComponentActivity() {
                     knownHostsPath = vault.knownHostsPath,
                     casCacheDir = cacheDir.resolve("cas").absolutePath,
                     pinnedFingerprint = pinnedFingerprint,
+                    surfaceInstance = "${Build.MODEL}-$fpSuffix",
+                    surfaceLabel = deviceDisplayNameCached,
                 )
                 val prevHandle = sessionHandle.getAndSet(0L)
                 val raw = withContext(Dispatchers.IO) {
@@ -1323,6 +1377,8 @@ class MainActivity : ComponentActivity() {
                     connectionSummary = "Connecting to $host:$port…"
                     startLivePollLoop(host, port)
                     startAudioPollLoop(newHandle)
+                    startSurfacePollLoop(newHandle)
+                    pushSurfaceState()
                 } else {
                     connectionSummary = "Connect failed: ${root?.get("error")?.jsonPrimitive?.content ?: "invalid native reply"}"
                 }
@@ -1724,6 +1780,257 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun readBatteryStatus(): Pair<Int, Boolean> {
+        val bm = getSystemService(BATTERY_SERVICE) as? BatteryManager ?: return (-1 to false)
+        val pct = runCatching {
+            val raw = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            if (raw in 0..100) raw else -1
+        }.getOrDefault(-1)
+        val charging = runCatching { bm.isCharging }.getOrDefault(false)
+        return pct to charging
+    }
+
+    private fun buildSurfaceStateWire(): SurfaceStateWire {
+        val (batteryPct, charging) = readBatteryStatus()
+        val mode = when {
+            !isForegrounded.get() -> "background"
+            selectedTab == RootTab.Stand -> if (standLiveSnapshot.subMode == "watch") "stand_watch" else "stand_music"
+            selectedTab == RootTab.Contexts -> "contexts"
+            selectedTab == RootTab.Ledger -> "ledger"
+            else -> "chat"
+        }
+        val readingWire = when (standReadingMode) {
+            StandReadingMode.Off -> "off"
+            StandReadingMode.Color -> "color"
+            StandReadingMode.BlackWhite -> "black_white"
+        }
+        return SurfaceStateWire(
+            mode = mode,
+            contextId = activeContextId,
+            contextLabel = activeContextLabel.takeIf { it.isNotBlank() },
+            activeChartKey = standLiveSnapshot.activeChartKey,
+            activeChartTitle = standLiveSnapshot.activeChartTitle,
+            activePart = standLiveSnapshot.activePart,
+            currentPage = standLiveSnapshot.currentPage,
+            totalPages = standLiveSnapshot.totalPages,
+            pinned = standLiveSnapshot.pinned,
+            staffScalePct = staffScalePct,
+            readingMode = readingWire,
+            brightnessMode = standBrightnessMode.prefValue,
+            audioMonitorEnabled = audioMonitorEnabled,
+            remoteMicArmed = remoteMicArmed && selectedTab == RootTab.Stand,
+            recording = audioClipRecorder.state.value is ClipCaptureState.Recording,
+            batteryPct = batteryPct,
+            charging = charging,
+            displayHz = displayHzCached,
+        )
+    }
+
+    private fun pushSurfaceState() {
+        val handle = sessionHandle.get()
+        if (handle == 0L || !NativeBridge.isLoaded) return
+        val payload = json.encodeToString(buildSurfaceStateWire())
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { NativeBridge.updateSurfaceState(handle, payload) }
+        }
+    }
+
+    private fun startSurfacePollLoop(handle: Long) {
+        surfacePollJob?.cancel()
+        surfacePollJob = lifecycleScope.launch(Dispatchers.IO) {
+            var lastBatteryPushMs = SystemClock.elapsedRealtime()
+            while (isActive && sessionHandle.get() == handle) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastBatteryPushMs >= 60_000L) {
+                    lastBatteryPushMs = now
+                    val snap = withContext(Dispatchers.Main) { buildSurfaceStateWire() }
+                    runCatching { NativeBridge.updateSurfaceState(handle, json.encodeToString(snap)) }
+                }
+                val raw = NativeBridge.pollSurfaceCommand(handle, 500L)
+                val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: continue
+                if (root["ok"]?.jsonPrimitive?.content != "true") continue
+                val data = root["data"] as? kotlinx.serialization.json.JsonObject ?: continue
+                val cueId = data["cue_id"]?.jsonPrimitive?.content ?: continue
+                val cmd = data["command"] as? kotlinx.serialization.json.JsonObject ?: continue
+                val reply = withContext(Dispatchers.Main) {
+                    handleIncomingSurfaceCommand(cmd)
+                }
+                runCatching {
+                    NativeBridge.replySurfaceCommand(handle, cueId, json.encodeToString(reply))
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingSurfaceCommand(
+        cmd: kotlinx.serialization.json.JsonObject,
+    ): SurfaceCommandReplyWire {
+        // Local safety gate 1: remote control applies ONLY while in Stand Mode in foreground.
+        if (!isForegrounded.get() || selectedTab != RootTab.Stand) {
+            return SurfaceCommandReplyWire(
+                outcome = SurfaceOutcomeWire(kind = "not_in_stand_mode"),
+                state = buildSurfaceStateWire(),
+            )
+        }
+
+        val kind = cmd["cmd"]?.jsonPrimitive?.content.orEmpty()
+        val prefs = getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
+        val outcome: SurfaceOutcomeWire = when (kind) {
+            "open_context" -> {
+                val target = cmd["target"]?.jsonPrimitive?.content?.trim().orEmpty()
+                val match = contexts.firstOrNull {
+                    it.contextId.equals(target, ignoreCase = true) ||
+                        it.label.equals(target, ignoreCase = true)
+                }
+                if (match == null) {
+                    SurfaceOutcomeWire("rejected", "context '$target' not found")
+                } else {
+                    switchActiveContext(match.contextId, match.label)
+                    SurfaceOutcomeWire("applied", match.label)
+                }
+            }
+            "select_chart" -> {
+                val chartKey = cmd["chart_key"]?.jsonPrimitive?.content?.trim().orEmpty()
+                val force = cmd["force"]?.jsonPrimitive?.content == "true"
+                if (standLiveSnapshot.pinned && !force) {
+                    SurfaceOutcomeWire("held_local", "chart is pinned locally")
+                } else {
+                    remoteSignalSeq += 1L
+                    remoteChartSignal = remoteSignalSeq to chartKey.ifBlank { "latest" }
+                    SurfaceOutcomeWire("applied")
+                }
+            }
+            "select_part" -> {
+                val voiceId = cmd["voice_id"]?.jsonPrimitive?.content?.trim().orEmpty()
+                remoteSignalSeq += 1L
+                remoteVoiceSignal = remoteSignalSeq to voiceId.takeIf { it.isNotBlank() }
+                SurfaceOutcomeWire("applied", voiceId.ifBlank { "Full Score" })
+            }
+            "turn_page" -> {
+                val targetObj = cmd["target"] as? kotlinx.serialization.json.JsonObject
+                val pageKind = targetObj?.get("kind")?.jsonPrimitive?.content.orEmpty()
+                val action = when (pageKind) {
+                    "next" -> "next"
+                    "prev" -> "prev"
+                    "page" -> targetObj?.get("page")?.jsonPrimitive?.content ?: "1"
+                    else -> null
+                }
+                if (action == null) {
+                    SurfaceOutcomeWire("rejected", "invalid page target")
+                } else {
+                    remoteSignalSeq += 1L
+                    remotePageSignal = remoteSignalSeq to action
+                    SurfaceOutcomeWire("applied")
+                }
+            }
+            "set_pinned" -> {
+                val pinned = cmd["pinned"]?.jsonPrimitive?.content == "true"
+                remoteSignalSeq += 1L
+                remotePinSignal = remoteSignalSeq to pinned
+                SurfaceOutcomeWire("applied")
+            }
+            "show_cue" -> {
+                val text = cmd["text"]?.jsonPrimitive?.content?.trim().orEmpty()
+                val secs = cmd["duration_secs"]?.jsonPrimitive?.content?.toIntOrNull()?.coerceIn(0, 120) ?: 8
+                if (text.isBlank()) {
+                    SurfaceOutcomeWire("rejected", "empty cue text")
+                } else {
+                    surfaceCueJob?.cancel()
+                    surfaceCueText = text
+                    val holdSecs = if (secs == 0) 8 else secs
+                    surfaceCueJob = lifecycleScope.launch {
+                        delay(holdSecs * 1000L)
+                        surfaceCueText = null
+                    }
+                    SurfaceOutcomeWire("applied")
+                }
+            }
+            "set_display" -> {
+                cmd["reading_mode"]?.jsonPrimitive?.content?.let { raw ->
+                    val rm = when (raw) {
+                        "off" -> StandReadingMode.Off
+                        "black_white", "bw" -> StandReadingMode.BlackWhite
+                        else -> StandReadingMode.Color
+                    }
+                    standReadingMode = rm
+                    prefs.edit().putString("stand_reading_mode", rm.prefValue).apply()
+                }
+                cmd["brightness"]?.jsonPrimitive?.content?.let { raw ->
+                    val br = StandBrightnessMode.fromPref(raw)
+                    standBrightnessMode = br
+                    prefs.edit().putString("stand_brightness_mode", br.prefValue).apply()
+                }
+                cmd["staff_scale_pct"]?.jsonPrimitive?.content?.toIntOrNull()?.let { pct ->
+                    val clamped = pct.coerceIn(75, 150)
+                    staffScalePct = clamped
+                    prefs.edit().putInt("stand_staff_scale_pct", clamped).apply()
+                }
+                SurfaceOutcomeWire("applied")
+            }
+            "set_audio_monitor" -> {
+                val enabled = cmd["enabled"]?.jsonPrimitive?.content == "true"
+                if (audioMonitorEnabled != enabled) {
+                    toggleAudioMonitor()
+                }
+                SurfaceOutcomeWire("applied")
+            }
+            "record" -> {
+                // Local safety gate 2: remote mic MUST be explicitly armed on this tablet.
+                if (!remoteMicArmed) {
+                    SurfaceOutcomeWire("mic_not_armed")
+                } else {
+                    when (cmd["op"]?.jsonPrimitive?.content) {
+                        "start" -> {
+                            val granted = ContextCompat.checkSelfPermission(
+                                this,
+                                Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                SurfaceOutcomeWire("rejected", "RECORD_AUDIO permission not granted on tablet")
+                            } else {
+                                val maxSecs = cmd["max_secs"]?.jsonPrimitive?.content?.toIntOrNull()?.coerceIn(1, 60) ?: 60
+                                startClipRecordingInternal()
+                                remoteRecordTimeoutJob?.cancel()
+                                remoteRecordTimeoutJob = lifecycleScope.launch {
+                                    delay(maxSecs * 1000L)
+                                    if (audioClipRecorder.state.value is ClipCaptureState.Recording) {
+                                        audioClipRecorder.stop()
+                                        pushSurfaceState()
+                                    }
+                                }
+                                SurfaceOutcomeWire("applied", "recording (max ${maxSecs}s)")
+                            }
+                        }
+                        "stop" -> {
+                            remoteRecordTimeoutJob?.cancel()
+                            val action = cmd["action"]?.jsonPrimitive?.content ?: "save"
+                            audioClipRecorder.stop()
+                            when (action) {
+                                "discard" -> {
+                                    audioClipRecorder.discard()
+                                    SurfaceOutcomeWire("applied", "discarded")
+                                }
+                                "send" -> {
+                                    uploadStagedAudioClip(triggerTurn = true)
+                                    SurfaceOutcomeWire("applied", "uploading and sending")
+                                }
+                                else -> {
+                                    uploadStagedAudioClip(triggerTurn = false)
+                                    SurfaceOutcomeWire("applied", "uploading to CAS")
+                                }
+                            }
+                        }
+                        else -> SurfaceOutcomeWire("rejected", "unknown record op")
+                    }
+                }
+            }
+            else -> SurfaceOutcomeWire("rejected", "unsupported command '$kind'")
+        }
+
+        val freshState = buildSurfaceStateWire()
+        return SurfaceCommandReplyWire(outcome = outcome, state = freshState)
     }
 
     private fun playCasAudioClip(ref: MobileAudioRef) {

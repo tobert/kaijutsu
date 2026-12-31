@@ -657,3 +657,68 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_standTelemetr
         Ok(session.stand_telemetry(&dev, &m))
     })
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_updateSurfaceState(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    state_json: JString,
+) -> jstring {
+    catch_reply(&mut env, |env| {
+        let raw = read_str(env, state_json)?;
+        let state: kaijutsu_types::SurfaceState =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid surface state json: {e}"))?;
+        let session = session_arc(handle)?;
+        session.update_surface_state(state);
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_setSurfaceAliases(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    aliases_json: JString,
+) -> jstring {
+    catch_reply(&mut env, |env| {
+        let raw = read_str(env, aliases_json)?;
+        let aliases: Vec<String> =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid aliases json: {e}"))?;
+        let session = session_arc(handle)?;
+        session.set_surface_aliases(aliases);
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_pollSurfaceCommand(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    timeout_ms: jlong,
+) -> jstring {
+    catch_reply(&mut env, |_env| {
+        let session = session_arc(handle)?;
+        Ok(session.poll_surface_command(timeout_ms.max(0) as u64))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_replySurfaceCommand(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    cue_id: JString,
+    reply_json: JString,
+) -> jstring {
+    catch_reply(&mut env, |env| {
+        let id = read_str(env, cue_id)?;
+        let raw = read_str(env, reply_json)?;
+        let reply: kaijutsu_types::SurfaceCommandReply =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid surface reply json: {e}"))?;
+        let session = session_arc(handle)?;
+        Ok(session.reply_surface_command(&id, reply))
+    })
+}

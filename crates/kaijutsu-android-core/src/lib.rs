@@ -20,6 +20,7 @@ pub mod media;
 pub mod notify;
 pub mod projection;
 pub mod session;
+pub mod surface;
 
 pub use audio::{
     AudioOutputEvent, DecodedAudio, FRAME_ERROR, FRAME_FLUSH, FRAME_PLAY_PCM,
@@ -48,3 +49,4 @@ pub use session::{
     MobileSession, MobileTranscriptSnapshot, ReconcileOutcome, SendOutcome, UploadedAudioClip,
     UploadedImageClip,
 };
+pub use surface::{IncomingSurfaceCommand, MobileSurfaceController};

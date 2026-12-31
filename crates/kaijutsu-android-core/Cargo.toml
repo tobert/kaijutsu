@@ -24,9 +24,14 @@ kaijutsu-cas.workspace = true
 kaijutsu-client.workspace = true
 kaijutsu-present = { path = "../kaijutsu-present", default-features = false }
 kaijutsu-types.workspace = true
+kaijutsu-wire.workspace = true
 
+capnp.workspace = true
+capnp-rpc.workspace = true
+futures.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
+tokio-util = { workspace = true, features = ["compat"] }
 rand.workspace = true
 png = "0.18"
 resvg = "0.47"
