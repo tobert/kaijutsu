@@ -172,6 +172,13 @@ struct ConsoleAssistStopResult {
   }
 }
 
+struct SubmitShellDraftOutcome {
+  union {
+    ok @0 :Common.BlockId;
+    refused @1 :Common.Refusal;
+  }
+}
+
 # ── Handshake & Console capability ─────────────────────────────────────────
 
 interface ConsoleWorld {
@@ -183,7 +190,7 @@ interface ConsoleWorld {
 }
 
 interface Console {
-  # Next free ordinal: 11.
+  # Next free ordinal: 12.
 
   ping @0 (trace :Common.TraceContext)
       -> (kernelId :Data, serverTimeNs :UInt64);
@@ -216,4 +223,9 @@ interface Console {
       -> (result :ConsoleAssistDecideResult);
   assistStop @10 (consoleCtx :Data, trace :Common.TraceContext)
       -> (result :ConsoleAssistStopResult);
+
+  # Run the caller's stored draft in their own live root console. expectedText
+  # must match the stored text exactly; it is never a source of commands.
+  submitShellDraft @11 (contextId :Data, expectedText :Text, trace :Common.TraceContext)
+      -> (outcome :SubmitShellDraftOutcome);
 }

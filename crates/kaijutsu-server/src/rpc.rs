@@ -2708,6 +2708,7 @@ impl ui_kernel::Server for KernelImpl {
         let guard = self.gate.admit_global_read();
         let hidden = pry!(guard.hidden_contexts());
         let crate::rpc_admission::ListContextsDeps {
+            person,
             kernel: kernel_arc,
             kernel_db: kernel_db_arc,
             semantic_index,
@@ -2720,18 +2721,28 @@ impl ui_kernel::Server for KernelImpl {
                 let contexts: Vec<kaijutsu_kernel::ContextHandle> = kernel_arc
                     .drift().read().list_contexts().into_iter()
                     .filter(|ctx| !hidden.contains(&ctx.id)).cloned().collect();
-                let db_map: HashMap<ContextId, ContextRow> = kernel_db_arc
-                    .lock()
-                    .list_all_contexts()
-                    .map_err(|e| capnp::Error::failed(format!("list_contexts: context rows unreadable: {e}")))?
-                    .into_iter()
-                    .map(|r| (r.context_id, r))
-                    .collect();
                 let listed: Vec<ContextId> = contexts.iter().map(|ctx| ctx.id).collect();
-                let facts_by_ctx: HashMap<ContextId, kaijutsu_kernel::kernel_db::ContextFacts> = kernel_db_arc
-                    .lock()
-                    .context_facts_for(&listed)
-                    .map_err(|e| capnp::Error::failed(format!("list_contexts: context facts unreadable: {e}")))?;
+                let (db_map, facts_by_ctx, own_root_console_id) = {
+                    let db = kernel_db_arc.lock();
+                    let db_map: HashMap<ContextId, ContextRow> = db.list_all_contexts()
+                        .map_err(|e| capnp::Error::failed(format!("list_contexts: context rows unreadable: {e}")))?
+                        .into_iter()
+                        .map(|r| (r.context_id, r))
+                        .collect();
+                    let facts_by_ctx = db.context_facts_for(&listed)
+                        .map_err(|e| capnp::Error::failed(format!("list_contexts: context facts unreadable: {e}")))?;
+                    // Read the pointer with the rows and facts: rotation changes
+                    // all three at once. Never name a context outside this listing.
+                    let own_root_console_id = match person {
+                        Some(person) => db.get_character(person)
+                            .map_err(|e| capnp::Error::failed(format!("list_contexts: caller's character unreadable: {e}")))?
+                            .filter(|sheet| sheet.is_live_root())
+                            .and_then(|sheet| sheet.root_ctx)
+                            .filter(|id| listed.contains(id) && db_map.get(id).is_some_and(|row| !row.is_archived())),
+                        None => None,
+                    };
+                    (db_map, facts_by_ctx, own_root_console_id)
+                };
                 let track_of: HashMap<ContextId, String> = {
                     let db = kernel_db_arc.lock();
                     match db.list_all_attachments() {
@@ -2791,7 +2802,11 @@ impl ui_kernel::Server for KernelImpl {
                     .await
                     .map_err(capnp::Error::failed)?;
 
-                let mut ctx_list = results.get().init_contexts(contexts.len() as u32);
+                let mut result = results.get();
+                if let Some(id) = own_root_console_id {
+                    result.set_own_root_console_id(id.as_bytes());
+                }
+                let mut ctx_list = result.init_contexts(contexts.len() as u32);
 
                 for (i, ctx) in contexts.iter().enumerate() {
                     let mut c = ctx_list.reborrow().get(i as u32);
@@ -4113,6 +4128,31 @@ impl console_capnp::console::Server for ConsoleImpl {
         }.instrument(trace_span))
     }
 
+    fn submit_shell_draft(
+        self: Rc<Self>,
+        params: console_capnp::console::SubmitShellDraftParams,
+        mut results: console_capnp::console::SubmitShellDraftResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let trace_span = extract_rpc_trace(p.get_trace(), "submit_shell_draft");
+        let context_id = pry!(context_id_param(pry!(p.get_context_id())));
+        let expected_text = pry!(pry!(p.get_expected_text()).to_str()).to_owned();
+        let gate = self.gate.clone();
+        Promise::from_future(async move {
+            let outcome = match gate.admit_console_draft(context_id).await {
+                Ok(guard) => guard.submit(&expected_text).await?,
+                Err(crate::rpc_admission::WireAdmissionError::Refused(refusal)) => Err(refusal),
+                Err(crate::rpc_admission::WireAdmissionError::Rpc(error)) => return Err(error),
+            };
+            let b = results.get().init_outcome();
+            match outcome {
+                Ok(id) => set_block_id(&mut b.init_ok(), &id),
+                Err(refusal) => set_refusal(&mut b.init_refused(), &refusal),
+            }
+            Ok(())
+        }.instrument(trace_span))
+    }
+
     fn declare_context_mcp_servers(
         self: Rc<Self>,
         params: console_capnp::console::DeclareContextMcpServersParams,
@@ -5428,7 +5468,7 @@ fn record_context_switch(connection: &Rc<RefCell<ConnectionState>>, new_id: Cont
 /// Inspect a `UiKernel.shellExecute` program for any statically planned `kj`
 /// invocation whose verb requires the `kaijutsu-console` subsystem. Dynamic
 /// shell invocations (`CMD=quiesce; kj system $CMD`) are additionally refused
-/// at runtime inside `KjDispatcher::dispatch` via `Invocation.deny_console_only_verbs`.
+/// at runtime inside `KjDispatcher::dispatch` by the invocation's UI scope.
 fn planned_console_only_kj(code: &str) -> Option<String> {
     let statements = kaish_kernel::plan_program(code).ok()?;
     for stmt in statements {
@@ -5491,9 +5531,35 @@ pub(crate) async fn execute_shell_command_with_causal(
     let reviewer = context_reviewer_for(kernel, context_id, user_principal_id).await;
     let identity = ShellIdentity { requester: user_principal_id, performer: user_principal_id,
         reviewer, context: context_id, session };
-    let (submission, mut switches) = kaijutsu_kernel::runtime::interactive::submit_scoped_with_causal(
+    let (submission, switches) = kaijutsu_kernel::runtime::interactive::submit_scoped_with_causal(
         &kernel.kernel, identity, policy, source, user_initiated, true, causal,
     ).await.map_err(capnp::Error::failed)?;
+    record_shell_switches(connection, switches);
+    Ok(submission)
+}
+
+pub(crate) async fn execute_console_draft(
+    draft: kaijutsu_kernel::block_store::DraftSubmission,
+    context_id: ContextId,
+    principal: PrincipalId,
+    policy: ShellPolicy,
+    kernel: &SharedKernelState,
+    connection: &Rc<RefCell<ConnectionState>>,
+) -> Result<kaijutsu_kernel::runtime::interactive::ShellSubmission, capnp::Error> {
+    let session = connection.borrow().session_id;
+    let reviewer = context_reviewer_for(kernel, context_id, principal).await;
+    let identity = ShellIdentity { requester: principal, performer: principal, reviewer, context: context_id, session };
+    let (submission, switches) = kaijutsu_kernel::runtime::interactive::submit_console_draft(
+        &kernel.kernel, identity, policy, draft,
+    ).await.map_err(capnp::Error::failed)?;
+    record_shell_switches(connection, switches);
+    Ok(submission)
+}
+
+fn record_shell_switches(
+    connection: &Rc<RefCell<ConnectionState>>,
+    mut switches: tokio::sync::mpsc::UnboundedReceiver<kaijutsu_kernel::runtime::command::ContextSwitch>,
+) {
     let connection = connection.clone();
     tokio::task::spawn_local(async move {
         while let Some(switch) = switches.recv().await {
@@ -5501,7 +5567,6 @@ pub(crate) async fn execute_shell_command_with_causal(
             let _ = switch.applied.send(());
         }
     });
-    Ok(submission)
 }
 
 struct KjCatalogEntry {

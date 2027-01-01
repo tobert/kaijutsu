@@ -823,16 +823,23 @@ impl KjDispatcher {
             return KjResult::ok_ephemeral(self.help_for(caller), ContentType::Markdown);
         }
 
-        // Non-console wire shell paths (`UiKernel.shellExecute` / `submitInput`
-        // shell mode) cannot invoke person- or console-admin-only `kj` verbs.
-        if caller.inv.deny_console_only_verbs
-            && !caller.privileged
-            && !effect::is_help_request(argv)
+        // Check expanded argv in the context this invocation actually runs in.
+        use crate::invocation::ConsoleVerbScope;
+        let scope = caller.inv.console_verb_scope;
+        if !matches!(scope, ConsoleVerbScope::Unrestricted)
             && let Some(leaf) = person::requires_console_subsystem(argv)
         {
-            return KjResult::Err(format!(
-                "kj {leaf} requires the kaijutsu-console subsystem and cannot run on kaijutsu-ui"
-            ));
+            match scope {
+                ConsoleVerbScope::Ui if !caller.privileged => return KjResult::Err(format!(
+                    "kj {leaf} requires the kaijutsu-console subsystem and cannot run on kaijutsu-ui"
+                )),
+                ConsoleVerbScope::OwnRootDraft(_) if !caller.inv.has_live_console_draft_standing(self.kernel()) => {
+                    return KjResult::Err(format!(
+                        "kj {leaf} from a console draft requires the original live root console and a live user key"
+                    ));
+                }
+                _ => {}
+            }
         }
 
         if effect::is_help_request(argv)

@@ -612,9 +612,9 @@ pub fn status_line(model: &StatusModel, width: u16, palette: &Palette) -> Line<'
 pub fn legend_line(width: u16, palette: &Palette) -> Line<'static> {
     // Widest first; the first tier that fits wins, and the last is the floor.
     let tiers = [
-        "Ctrl+A: 0-9 seat · n/p step · Ctrl+A last · \" picker · b boards · t diagnostics · m stage · ' switch · A rename · r rotate · l ledger · s score · [ copy · ] paste · Esc cancel",
-        "Ctrl+A: 0-9 · n/p · ^A · \" pick · b board · t diag · r rotate · l ledger · s score · [ copy ] paste",
-        "Ctrl+A: 0-9 · ^A · \" pick · b board · t diag",
+        "Ctrl+A: 0-9 seat · c console · n/p step · Ctrl+A last · \" picker · b boards · t diagnostics · m stage · ' switch · A rename · r rotate · l ledger · s score · [ copy · ] paste · Esc cancel",
+        "Ctrl+A: 0-9 · c console · n/p · ^A · \" pick · b · t · r rotate · l ledger · s · [ copy ] paste",
+        "Ctrl+A: 0-9 · c console · ^A · \" pick · b · t",
     ];
     let width = usize::from(width.max(1));
     let text = tiers
@@ -1106,6 +1106,7 @@ mod tests {
         assert!(wide.contains("[ copy"), "got {wide:?}");
         assert!(wide.contains("r rotate"), "got {wide:?}");
         assert!(!narrow.contains("ledger"));
+        assert!(narrow.contains("c console"), "got {narrow:?}");
         let full = text(&legend_line(200, &palette));
         assert!(full.contains("Esc cancel"), "got {full:?}");
         assert!(narrow.chars().count() <= 50);

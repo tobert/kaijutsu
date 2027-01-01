@@ -37,6 +37,12 @@ pub trait DraftSink: 'static {
     /// Submit `context_id`'s draft as a turn, with the player's `edge` of
     /// context when known, and return the block it became.
     fn submit(&self, context_id: ContextId, edge: Option<InputEdge>) -> impl Future<Output = Result<BlockId, String>>;
+    /// Submit the caller's own root console draft. `expected_text` is a
+    /// precondition, not the source to execute. A sink without a console
+    /// route must refuse rather than use the ordinary submit.
+    fn submit_shell_draft(&self, _context_id: ContextId, _expected_text: String) -> impl Future<Output = Result<BlockId, String>> {
+        std::future::ready(Err("console draft submit is unavailable".into()))
+    }
     /// Read `context_id`'s draft text.
     fn read(&self, context_id: ContextId) -> impl Future<Output = Result<String, String>>;
 }
@@ -59,6 +65,16 @@ impl DraftSink for ActorHandle {
         async move {
             actor
                 .submit_input_with_edge(context_id, false, edge)
+                .await
+                .map(|result| result.block_id)
+                .map_err(submit_failure)
+        }
+    }
+
+    fn submit_shell_draft(&self, context_id: ContextId, expected_text: String) -> impl Future<Output = Result<BlockId, String>> {
+        let actor = self.clone();
+        async move {
+            ActorHandle::submit_shell_draft(&actor, context_id, expected_text)
                 .await
                 .map(|result| result.block_id)
                 .map_err(submit_failure)
@@ -93,6 +109,7 @@ enum Outgoing {
     Edit { context_id: ContextId, generation: u64, edit: DraftEdit },
     Flush(oneshot::Sender<()>),
     Submit { context_id: ContextId, edge: Option<InputEdge>, done: oneshot::Sender<Result<BlockId, String>> },
+    SubmitShellDraft { context_id: ContextId, expected_text: String, done: oneshot::Sender<Result<BlockId, String>> },
     Read { context_id: ContextId, done: oneshot::Sender<Result<String, String>> },
 }
 
@@ -160,6 +177,9 @@ pub fn channel<S: DraftSink>(sink: S) -> (DraftOutbox, impl Future<Output = ()>,
                 Outgoing::Submit { context_id, edge, done } => {
                     let _ = done.send(sink.submit(context_id, edge).await);
                 }
+                Outgoing::SubmitShellDraft { context_id, expected_text, done } => {
+                    let _ = done.send(sink.submit_shell_draft(context_id, expected_text).await);
+                }
                 Outgoing::Read { context_id, done } => {
                     let _ = done.send(sink.read(context_id).await);
                 }
@@ -214,6 +234,21 @@ impl DraftOutbox {
     ) -> impl Future<Output = Result<BlockId, OutboxError>> + use<> {
         let (done, wait) = oneshot::channel();
         let queued = self.send(Outgoing::Submit { context_id, edge, done });
+        async move {
+            queued?;
+            wait.await.map_err(|_| OutboxError::StoppedBeforeReply("draft"))?.map_err(OutboxError::Refused)
+        }
+    }
+
+    /// Queue a console-only shell submit behind the edits already sent. The
+    /// kernel compares its draft with `expected_text` before accepting it.
+    pub fn submit_shell_draft(
+        &self,
+        context_id: ContextId,
+        expected_text: String,
+    ) -> impl Future<Output = Result<BlockId, OutboxError>> + use<> {
+        let (done, wait) = oneshot::channel();
+        let queued = self.send(Outgoing::SubmitShellDraft { context_id, expected_text, done });
         async move {
             queued?;
             wait.await.map_err(|_| OutboxError::StoppedBeforeReply("draft"))?.map_err(OutboxError::Refused)
@@ -520,6 +555,12 @@ mod tests {
             }
         }
 
+        async fn submit_shell_draft(&self, context_id: ContextId, expected_text: String) -> Result<BlockId, String> {
+            assert_eq!(*self.text.borrow(), expected_text);
+            self.log.borrow_mut().push("submit shell draft".into());
+            Ok(block(context_id))
+        }
+
         fn read(&self, _context_id: ContextId) -> impl Future<Output = Result<String, String>> {
             let this = self.clone();
             async move {
@@ -572,6 +613,22 @@ mod tests {
                 *sink.log.borrow(),
                 ["edit:a", "submit:start", "submit:end", "edit:b", "read", "edit:c"]
             );
+        });
+    }
+
+    #[test]
+    fn a_console_submit_queues_between_edits_before_it_is_polled() {
+        local(async {
+            let sink = LogSink::new();
+            let (outbox, mut landed) = spawn_local(sink.clone());
+            let ctx = ContextId::new();
+            outbox.edit(ctx, 1, op(0, "echo café ")).unwrap();
+            let submit = outbox.submit_shell_draft(ctx, "echo café ".into());
+            outbox.edit(ctx, 2, op(10, "later")).unwrap();
+            assert_eq!(submit.await.unwrap(), block(ctx));
+            assert_eq!(next(&mut landed).await.generation, 1);
+            assert_eq!(next(&mut landed).await.generation, 2);
+            assert_eq!(*sink.log.borrow(), ["edit:echo café ", "submit shell draft", "edit:later"]);
         });
     }
 
@@ -671,6 +728,10 @@ mod tests {
             outbox.edit(ctx, 1, op(0, "a")).unwrap();
             outbox.flush().await.unwrap();
             assert_eq!(outbox.submit(ctx, None).await.unwrap(), block(ctx));
+            assert_eq!(
+                outbox.submit_shell_draft(ctx, "draft".into()).await.unwrap_err(),
+                OutboxError::Refused("console draft submit is unavailable".into()),
+            );
             assert_eq!(outbox.read(ctx).await.unwrap(), "draft");
         };
         futures::executor::block_on(futures::future::join(writer, driver));

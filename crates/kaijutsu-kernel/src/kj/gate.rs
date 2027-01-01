@@ -1124,6 +1124,15 @@ async fn run_gate_once(
         }
     }
 
+    // The approval worker has no live Console channel or current shell
+    // context to recheck. Never give it executable source from a console draft.
+    let scoped_shell = spec.origin == Origin::Hook && spec.exec_source.is_some()
+        && matches!(caller.inv.console_verb_scope, crate::invocation::ConsoleVerbScope::OwnRootDraft(_));
+    if scoped_shell && matches!(verdict, AskVerdict::Escalate) {
+        return GateOutcome::unavailable_without_row(
+            "This console draft needs approval before execution. No ask was opened and nothing ran; use a standalone :kj command if applicable.".into());
+    }
+
     // Read before the row commits, so the directory recorded is the one the
     // ask was raised in rather than one a later `cd` moved to.
     let (mut ask, remote) = match build_ask(kernel, caller, &spec, remote_mode).await {
@@ -1145,6 +1154,11 @@ async fn run_gate_once(
     if let Some(judge) = judge {
         ask.signals.extend(judge.signals());
         ask.description = format!("{}\n\n{}", ask.description, judge.note());
+    }
+
+    if scoped_shell {
+        ask.exec_source = None;
+        ask.exec_stdin = None;
     }
 
     // 3. Durable before asked — the row commits before anyone is told. A

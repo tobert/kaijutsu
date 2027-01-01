@@ -15,7 +15,7 @@ key's live standing, when the subsystem is opened.
 | Subsystem | Schema | Who may open it | Purpose |
 |---|---|---|---|
 | `kaijutsu-ui` | `ui.capnp` | `user`, `agent`, `device`, and `unknown` keys (bounded by `Reader::may_read` and per-context admission) | Roster, block queries, compose input, subscriptions, boards, editor pop-ups |
-| `kaijutsu-console` | `console.capnp` | A `user` key of a live root person | Console `kj`, `kj.person` asks, REPL, console assist, context MCP declaration |
+| `kaijutsu-console` | `console.capnp` | A `user` key of a live root person | Console `kj`, root-console shell draft submit, `kj.person` asks, REPL, console assist, context MCP declaration |
 | `kaijutsu-control` | `control.capnp` | `user` keys, enrolled `agent` and `device` keys, and a live person's `device` key | Approval ledger queue and `decideAsk` (T4), `mcp-<owner>` session binding. `kj.person`, `--remember`, and held root drifts still require a live `user` key. |
 | `kaijutsu-kaishd` | `kaishd.capnp` | `kaishd` keys only | Confined shell execution, durable background ops, anchored file RPCs |
 | `kaijutsu-audio` | `audio.capnp` | An `audio` key whose principal is a live `audio/<host>` rig | Clock reports, PCM and MIDI routing, `AudioNodeCommands`, and digest-bound CAS reads (`Audio.openCas`/`AudioCasReader`) |
@@ -41,6 +41,28 @@ path.
 
 A client sends its protocol major when it binds, and the server refuses a
 different one. Schema changes follow [schema/README.md](../schema/README.md).
+
+## Submitting a shell draft from a root console
+
+Compose edits and command results stay on `kaijutsu-ui`. In your own live root
+console, `Console.submitShellDraft` runs the stored draft through kaish on
+`kaijutsu-console`. The call verifies your live `user` key, console ownership,
+and the submit and shell facades. It accepts only an exact match for the
+stored draft, including whitespace. Your submitted copy is never executed.
+After pre-call checks, the kernel verifies that the connection still has its
+live user key and that the original root console is still current before
+consuming the draft. If either check fails, or a sibling changed or consumed
+the draft revision, nothing runs and any remaining draft stays in place.
+
+Console-only `kj` verbs also recheck the live key and the original root console
+when they run. Switching context within a program does not carry that access
+to the new context. If a pre-call gate would need to store the program for
+later approval, the submit refuses without opening that ask or consuming the
+draft: the approval worker cannot recreate a live Console invocation. For a
+standalone `kj` verb, `:kj` uses the separate structured Console path and its
+existing approval behavior. `kaijutsu-ui` does not inherit Console access.
+If the server does not implement `submitShellDraft`, the client reports that
+failure rather than retrying the command on `kaijutsu-ui`.
 
 ## Driving dynamic surfaces (`kj xr` and stand commands)
 

@@ -11,6 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::runtime::context_shell::ShellIdentity;
 
+/// Which console-only `kj` verbs a shell transport may reach. The transport
+/// restriction is independent of verb, capability, and approval checks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ConsoleVerbScope {
+    Unrestricted,
+    Ui,
+    OwnRootDraft(ContextId),
+}
+
 /// Default remaining cross-kernel hop budget for a new invocation.
 pub const DEFAULT_HOP_BUDGET: u32 = 4;
 /// Upper bound on active-wait and pending-ask cycle chains accepted from peers.
@@ -184,11 +193,8 @@ pub struct Invocation {
     /// budget returns its status instead of being killed. Never derived from
     /// shell variables.
     pub(crate) shell_deadline: Option<tokio::time::Instant>,
-    /// True when this invocation originated from a `kaijutsu-ui` shell path
-    /// rather than `kaijutsu-console` or trusted kernel lifecycle work.
-    /// Console-only verbs (`kj::person::requires_console_subsystem`) are
-    /// refused before dispatch.
-    pub(crate) deny_console_only_verbs: bool,
+    /// Set by the shell adapter, never by source or peer claims.
+    pub(crate) console_verb_scope: ConsoleVerbScope,
     /// Remaining cross-kernel hops (default [`DEFAULT_HOP_BUDGET`] = 4).
     /// Decremented on every peer crossing; incoming remote claims may lower
     /// this ceiling, never raise it.
@@ -228,7 +234,7 @@ impl Invocation {
             trace: TraceContext::empty(),
             rc_depth: 0,
             shell_deadline: None,
-            deny_console_only_verbs: false,
+            console_verb_scope: ConsoleVerbScope::Unrestricted,
             hop_budget: DEFAULT_HOP_BUDGET,
             token_budget: None,
             deadline_epoch_ms: None,
@@ -464,10 +470,18 @@ impl Invocation {
         Ok(())
     }
 
-    /// Mark whether this invocation must refuse console-only `kj` verbs.
-    pub(crate) fn with_deny_console_only_verbs(mut self, deny: bool) -> Self {
-        self.deny_console_only_verbs = deny;
+    pub(crate) fn with_console_verb_scope(mut self, scope: ConsoleVerbScope) -> Self {
+        self.console_verb_scope = scope;
         self
+    }
+
+    /// A Console draft can claim its input and reach console-only verbs
+    /// only while this session still stands for the original root console.
+    pub(crate) fn has_live_console_draft_standing(&self, kernel: &crate::Kernel) -> bool {
+        let ConsoleVerbScope::OwnRootDraft(root) = self.console_verb_scope else { return false };
+        self.context_id == Some(root) && self.actor_id == self.principal_id
+            && kernel.session_holds_user_key(self.session_id)
+            && matches!(kernel.kernel_db().lock().owns_live_root_console(self.principal_id, root), Ok(true))
     }
 
     /// Attach the enclosing shell call's kill deadline. Only the real shell

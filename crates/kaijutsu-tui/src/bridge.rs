@@ -158,6 +158,10 @@ impl KernelBridge {
         self.actor.list_contexts().await.context("list contexts")
     }
 
+    pub(crate) async fn list_contexts_with_root(&self) -> Result<(Vec<ContextInfo>, Option<ContextId>)> {
+        self.actor.list_contexts_with_root().await.context("list contexts")
+    }
+
     /// Resolve a `--context` argument: a context id, then a label, then
     /// create under that label, as a child of `--parent` or of the kernel's
     /// only live root context, in this process's working directory.

@@ -728,6 +728,12 @@ impl ActorHandle {
         self.call(async move |k| k.list_contexts().await).await
     }
 
+    /// List contexts with the authenticated caller's root console, when provided.
+    #[tracing::instrument(skip(self))]
+    pub async fn list_contexts_with_root(&self) -> Result<(Vec<ContextInfo>, Option<ContextId>), CallError> {
+        self.call(async move |k| k.list_contexts_with_root().await).await
+    }
+
     /// List every track's live state. Empty when no tracks exist or no beat scheduler is running.
     #[tracing::instrument(skip(self))]
     pub async fn list_tracks(&self) -> Result<Vec<crate::rpc::TrackInfo>, CallError> {
@@ -1223,6 +1229,16 @@ impl ActorHandle {
         edge: Option<InputEdge>,
     ) -> Result<SubmitResult, CallError> {
         self.call(async move |k| k.submit_input_with_edge(context_id, is_shell, edge).await).await
+    }
+
+    /// Submit the caller's own root console draft over this actor's SSH session.
+    #[tracing::instrument(skip(self, expected_text))]
+    pub async fn submit_shell_draft(
+        &self,
+        context_id: ContextId,
+        expected_text: String,
+    ) -> Result<SubmitResult, CallError> {
+        self.call(async move |k| k.submit_shell_draft(context_id, &expected_text).await).await
     }
 
     /// Read a whole VFS file through the kernel's `Vfs` capability.

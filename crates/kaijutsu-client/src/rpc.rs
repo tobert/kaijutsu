@@ -640,16 +640,29 @@ impl KernelHandle {
     /// List all contexts in this kernel.
     #[tracing::instrument(skip(self), name = "rpc_client.list_contexts")]
     pub async fn list_contexts(&self) -> Result<Vec<ContextInfo>, RpcError> {
+        self.list_contexts_with_root().await.map(|(contexts, _)| contexts)
+    }
+
+    /// List contexts with the authenticated caller's root console, when provided.
+    #[tracing::instrument(skip(self), name = "rpc_client.list_contexts_with_root")]
+    pub async fn list_contexts_with_root(&self) -> Result<(Vec<ContextInfo>, Option<ContextId>), RpcError> {
         let mut request = self.kernel.list_contexts_request();
         set_trace(request.get().init_trace());
         let response = request.send().promise.await?;
-        let contexts = response.get()?.get_contexts()?;
+        let reader = response.get()?;
+        let contexts = reader.get_contexts()?;
+        let own_root = parse_own_root_console_id(reader.get_own_root_console_id()?)?;
 
         let mut result = Vec::with_capacity(contexts.len() as usize);
         for ctx in contexts.iter() {
             result.push(parse_context_info(&ctx)?);
         }
-        Ok(result)
+        if let Some(id) = own_root
+            && !result.iter().any(|row| row.id == id && row.is_root_console && !row.archived)
+        {
+            return Err(RpcError::ServerError("list_contexts: root console is not a live listed root".into()));
+        }
+        Ok((result, own_root))
     }
 
     /// List every track's live state. Empty when no tracks exist or no beat scheduler is running.
@@ -2007,6 +2020,32 @@ impl KernelHandle {
         }
     }
 
+    /// Submit the caller's own root console draft. Do not fall back to UI:
+    /// an unanswered console call may already have been accepted.
+    #[tracing::instrument(skip(self, expected_text), name = "rpc_client.submit_shell_draft")]
+    pub async fn submit_shell_draft(
+        &self,
+        context_id: ContextId,
+        expected_text: &str,
+    ) -> Result<SubmitResult, RpcError> {
+        use crate::console_capnp::submit_shell_draft_outcome;
+
+        let console = self.console_client().await?;
+        let mut request = console.submit_shell_draft_request();
+        request.get().set_context_id(context_id.as_bytes());
+        request.get().set_expected_text(expected_text);
+        set_trace(request.get().init_trace());
+        let response = request.send().promise.await?;
+        match response.get()?.get_outcome()?.which()? {
+            submit_shell_draft_outcome::Ok(block_id) => Ok(SubmitResult {
+                block_id: parse_block_id(&block_id?)?,
+            }),
+            submit_shell_draft_outcome::Refused(r) => {
+                Err(RpcError::Refused(refusal_from_capnp(r?)?))
+            }
+        }
+    }
+
     // VFS
 
     /// Recursive snapshot listing with kernel-clamped depth/cap and generation stamps.
@@ -2318,6 +2357,17 @@ fn set_block_event_filter_builder(
             list.set(i as u32, (*kind).into());
         }
     }
+}
+
+fn parse_own_root_console_id(data: &[u8]) -> Result<Option<ContextId>, RpcError> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let id = parse_context_id(data)?;
+    if id.is_nil() {
+        return Err(RpcError::ServerError("list_contexts: nil root console ID".into()));
+    }
+    Ok(Some(id))
 }
 
 fn parse_context_id(data: &[u8]) -> Result<ContextId, RpcError> {
@@ -3062,6 +3112,25 @@ impl From<DecodeError> for RpcError {
 mod tests {
     use super::*;
     use capnp::message::Builder as MessageBuilder;
+
+    #[test]
+    fn listing_root_console_id_is_optional_but_must_be_valid() {
+        use crate::ui_capnp::ui_kernel;
+
+        let mut message = MessageBuilder::new_default();
+        let mut result = message.init_root::<ui_kernel::list_contexts_results::Builder<'_>>();
+        let read = |result: ui_kernel::list_contexts_results::Reader<'_>| {
+            parse_own_root_console_id(result.get_own_root_console_id().unwrap())
+        };
+        assert!(read(result.reborrow().into_reader()).unwrap().is_none());
+        let root = ContextId::new();
+        result.set_own_root_console_id(root.as_bytes());
+        assert_eq!(read(result.reborrow().into_reader()).unwrap(), Some(root));
+        result.set_own_root_console_id(&[0; 16]);
+        assert!(read(result.reborrow().into_reader()).is_err());
+        result.set_own_root_console_id(&[1]);
+        assert!(read(result.into_reader()).is_err());
+    }
 
     /// Implements no method: every call answers `Unimplemented`.
     struct EmptyKernel;

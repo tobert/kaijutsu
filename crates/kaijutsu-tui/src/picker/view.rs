@@ -105,6 +105,7 @@ fn heading(model: &PickerModel, focus: Focus, width: usize, palette: &Palette) -
 
 struct RosterLayout<'a> {
     width: usize,
+    context_marker: usize,
     label: usize,
     performer: usize,
     model: usize,
@@ -115,6 +116,9 @@ struct RosterLayout<'a> {
 impl<'a> RosterLayout<'a> {
     fn new(width: usize, rows: &[RosterItem<'_>], palette: &'a Palette) -> Self {
         let contexts = || rows.iter().filter_map(|item| match item { RosterItem::Context(r) => Some(*r), _ => None });
+        // Only a visible console with a numeric alias widens the marker column.
+        let context_marker = contexts().find(|r| r.own_root_console)
+            .map_or(0, |r| display_width(&RosterItem::Context(r).marker()));
         let label = contexts().map(|r| display_width(&r.label)).max().unwrap_or(0)
             .clamp(8, (width / 4).clamp(8, 24));
         let performer = if width >= 32 {
@@ -122,7 +126,7 @@ impl<'a> RosterLayout<'a> {
         } else { 0 };
         // Reserve marker, flags, state and age before assigning optional
         // columns. Keep room for the tail and leave the model out first.
-        let room = width.saturating_sub(23 + label + performer + usize::from(performer != 0));
+        let room = width.saturating_sub(23 + context_marker.saturating_sub(2) + label + performer + usize::from(performer != 0));
         let gate = if width >= 60 {
             contexts().filter_map(|r| r.gate_badge.as_deref()).map(display_width)
                 .max().unwrap_or(0).min(room.saturating_sub(8)).min(22)
@@ -132,7 +136,7 @@ impl<'a> RosterLayout<'a> {
             contexts().filter_map(|r| r.model.as_deref()).map(display_width)
                 .max().unwrap_or(0).min(model_room).min(23)
         } else { 0 };
-        Self { width, label, performer, model, gate, palette }
+        Self { width, context_marker, label, performer, model, gate, palette }
     }
 
     fn context(&self, r: &Row, current: bool) -> String {
@@ -162,7 +166,10 @@ impl<'a> RosterLayout<'a> {
             _ if selected => style.add_modifier(Modifier::DIM),
             _ => p.divider(),
         };
-        let marker = item.marker();
+        let mut marker = item.marker();
+        if matches!(item, RosterItem::Context(_)) && display_width(&marker) < self.context_marker {
+            marker = pad(&marker, self.context_marker);
+        }
         let body = match item {
             RosterItem::Context(r) => self.context(r, current == Some(r.context_id)),
             RosterItem::Guardian(g) => format!("  {} · {} · {}", g.name, g.state(now), g.metrics()),
@@ -337,16 +344,16 @@ fn hints(m: &PickerModel, width: usize) -> String {
     else { "q/Esc close" };
     let options = match m.focus {
         Focus::Boards => "Tab pane · j/k move · Enter topic · / filter",
-        Focus::Roster if m.horizon_open => "j/k move · Enter switch · p/P pin · d demote · Z pause/resume · a archive · c conclude · / filter",
-        Focus::Roster => "Tab pane · j/k move · Enter select · 0-9 switch · / filter · h horizon · p/P pin · d demote · Z pause/resume · a archive · c conclude",
+        Focus::Roster if m.horizon_open => "j/k move · Enter switch · p/P pin · d demote · Z pause/resume · a archive · / filter",
+        Focus::Roster => "c console · Tab pane · j/k move · Enter select · 0-9 switch · / filter · h horizon · p/P pin · d demote · Z pause/resume · a archive",
     };
     let zoom = if m.zoomed { "" } else { " · z zoom · Space expand · v preview" };
     let full = format!("{options}{zoom} · {close}");
     if display_width(&full) <= width { return full; }
     let short = match m.focus {
         Focus::Boards => "Tab · Enter topic · / filter · z zoom · Space/v preview",
-        Focus::Roster if m.horizon_open => "j/k · Enter · p/P/d/Z/a/c · / filter · z zoom",
-        Focus::Roster => "Tab · Enter · / filter · h horizon · p/P/d/Z · z · Space/v",
+        Focus::Roster if m.horizon_open => "j/k · Enter · p/P/d/Z/a · / filter · z zoom",
+        Focus::Roster => "c console · Tab · Enter · / filter · h horizon · p/P/d/Z/a · z · Space/v",
     };
     let concise = format!("{short} · {close}");
     if display_width(&concise) <= width { concise } else { format!("{close} · {short}") }

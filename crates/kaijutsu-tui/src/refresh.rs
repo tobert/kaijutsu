@@ -3,6 +3,7 @@
 //! Single-flight; open asks arrive via the actor's ledger watch instead.
 
 use kaijutsu_client::{ContextInfo, TrackInfo, turn_liveness::ListingStart};
+use kaijutsu_types::ContextId;
 
 use crate::app::App;
 use crate::bridge::KernelBridge;
@@ -14,6 +15,7 @@ use crate::picker;
 pub struct Refreshed {
     pub started: ListingStart,
     pub contexts: Option<Vec<ContextInfo>>,
+    pub own_root_console_id: Option<ContextId>,
     pub tracks: Option<Vec<TrackInfo>>,
     /// A failed `list_contexts` round. The rank and the hot set it drives
     /// keep whatever they had — `contexts` is `None` alongside this, so
@@ -29,12 +31,12 @@ pub struct Refreshed {
 /// Run one round against the kernel. Every await in the refresh lives here.
 pub async fn fetch(bridge: KernelBridge, epoch: u64) -> Refreshed {
     let started = ListingStart::default();
-    let (contexts, context_error) = match bridge.list_contexts().await {
-        Ok(contexts) => (Some(contexts), None),
-        Err(error) => (None, Some(format!("cannot refresh the context rank: {error}"))),
+    let (contexts, own_root_console_id, context_error) = match bridge.list_contexts_with_root().await {
+        Ok((contexts, own_root_console_id)) => (Some(contexts), own_root_console_id, None),
+        Err(error) => (None, None, Some(format!("cannot refresh the context rank: {error}"))),
     };
     let tracks = bridge.actor().list_tracks().await.ok();
-    Refreshed { started, contexts, tracks, context_error, epoch }
+    Refreshed { started, contexts, own_root_console_id, tracks, context_error, epoch }
 }
 
 /// Fold a finished round into the app. No await: this runs on the loop.
@@ -49,19 +51,20 @@ pub fn apply(app: &mut App, refreshed: Refreshed) {
             .map(|c| (cur, c.label.clone()))
     });
 
-    // A listing stored while this round ran (the context a `Ctrl+Z` create
-    // just made) is newer than the round's; the next round picks it up.
-    if let Some(mut contexts) = refreshed.contexts
-        && refreshed.epoch == app.listing_epoch()
-        && app.turns.reconcile(refreshed.started, &mut contexts)
-    {
-        app.set_contexts(contexts);
-        if let Some((cur, label)) = prev_live_label {
-            maybe_prime_rotation_switch(app, cur, &label);
+    // A listing replaced or invalidated while this round ran is newer
+    // than the round's; the next round picks it up.
+    if refreshed.epoch == app.listing_epoch() {
+        if let Some(mut contexts) = refreshed.contexts
+            && app.turns.reconcile(refreshed.started, &mut contexts)
+        {
+            app.set_context_listing(contexts, refreshed.own_root_console_id);
+            if let Some((cur, label)) = prev_live_label {
+                maybe_prime_rotation_switch(app, cur, &label);
+            }
+        } else if let Some(error) = refreshed.context_error {
+            app.invalidate_own_root_console();
+            app.note(error);
         }
-    }
-    if let Some(error) = refreshed.context_error {
-        app.note(error);
     }
     if let Some(tracks) = refreshed.tracks {
         app.tracks = tracks.iter().map(picker::track_row_from).collect();
@@ -202,6 +205,34 @@ mod tests {
         assert_eq!(app.contexts, vec![root], "a round read after the local listing applies");
     }
 
+    #[test]
+    fn own_root_changes_only_with_the_accepted_listing() {
+        let mut app = App::new("person");
+        let mut predecessor = context_row("console");
+        predecessor.is_root_console = true;
+        let mut successor = context_row("console");
+        successor.is_root_console = true;
+        app.set_context_listing(vec![predecessor.clone()], Some(predecessor.id));
+        let earlier = app.listing_epoch();
+        apply(&mut app, Refreshed {
+            contexts: Some(vec![successor.clone()]),
+            own_root_console_id: Some(successor.id),
+            epoch: earlier,
+            ..Default::default()
+        });
+        assert_eq!(app.own_root_console_id, Some(successor.id));
+        apply(&mut app, Refreshed {
+            contexts: Some(vec![predecessor.clone()]),
+            own_root_console_id: Some(predecessor.id),
+            epoch: earlier,
+            ..Default::default()
+        });
+        assert_eq!(app.own_root_console_id, Some(successor.id));
+        let epoch = app.listing_epoch();
+        apply(&mut app, Refreshed { contexts: Some(vec![successor]), epoch, ..Default::default() });
+        assert_eq!(app.own_root_console_id, None, "an absent field clears the hint, even with a root row");
+    }
+
     /// A failed `list_contexts` round is a `None` alongside a
     /// `context_error`, never an empty listing: the rank and the hot set it
     /// drives keep the last good row, and the player is told why the picker
@@ -209,16 +240,20 @@ mod tests {
     #[test]
     fn a_failed_context_round_keeps_the_old_rank_and_says_why() {
         let mut app = App::new("ann");
-        let kept = context_row("kept");
-        app.set_contexts(vec![kept.clone()]);
+        let mut kept = context_row("kept");
+        kept.is_root_console = true;
+        app.set_context_listing(vec![kept.clone()], Some(kept.id));
+        let epoch = app.listing_epoch();
         apply(
             &mut app,
             Refreshed {
                 context_error: Some("cannot refresh the context rank: kernel unreachable".into()),
+                epoch,
                 ..Default::default()
             },
         );
         assert_eq!(app.contexts, vec![kept], "a failed round never blanks the rank");
+        assert_eq!(app.own_root_console_id, None, "a failed round clears the routing hint");
         assert_eq!(app.notice(), Some("cannot refresh the context rank: kernel unreachable"));
     }
 

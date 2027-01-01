@@ -5,7 +5,8 @@
 //! no toolkit, no systems — just data transforms.
 
 use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, DriftKind, ErrorCategory, Role, Status};
-use kaijutsu_types::{ContextId, OutputData, OutputEntryType, OutputNode};
+use kaijutsu_types::{ContextId, OutputData, OutputEntryType, OutputNode, ToolKind};
+use std::fmt::Write;
 use strum::EnumIter;
 
 /// The color role a block asks its client's theme for.
@@ -868,6 +869,59 @@ pub fn format_single_block(
     }
 }
 
+fn format_structured_kj(input: &str) -> Option<String> {
+    let input: serde_json::Map<String, serde_json::Value> = serde_json::from_str(input).ok()?;
+    if input.len() != 1 {
+        return None;
+    }
+    let mut command = String::from("$ kj");
+    for arg in input.get("argv")?.as_array()? {
+        command.push(' ');
+        push_kaish_word(&mut command, arg.as_str()?);
+    }
+    Some(command)
+}
+
+fn push_kaish_word(out: &mut String, word: &str) {
+    // Keep ordinary identifiers readable without giving kaish a flag, number,
+    // keyword, or other syntax to interpret. `--` is kj's option terminator.
+    let bare = word.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && word.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !matches!(word, "local" | "if" | "for" | "while" | "case" | "function"
+            | "break" | "continue" | "return" | "exit" | "true" | "false"
+            | "string" | "int" | "float" | "bool");
+    if word == "--" || bare {
+        out.push_str(word);
+    } else if !word.contains('\'') && !word.chars().any(escape_in_transcript) {
+        out.push('\'');
+        out.push_str(word);
+        out.push('\'');
+    } else {
+        out.push('"');
+        for ch in word.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '$' => out.push_str("\\$"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                ch if escape_in_transcript(ch) => {
+                    write!(out, "\\u{:04x}", ch as u32).expect("writing to a String cannot fail");
+                }
+                ch => out.push(ch),
+            }
+        }
+        out.push('"');
+    }
+}
+
+fn escape_in_transcript(ch: char) -> bool {
+    // In addition to terminal controls, expose directional controls and
+    // Unicode line breaks so they cannot disguise the argument boundary.
+    ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Inner formatting dispatch — may produce trailing whitespace.
 fn format_block_inner(
     block: &BlockSnapshot,
@@ -888,6 +942,11 @@ fn format_block_inner(
         },
         BlockKind::ToolCall => {
             let name = block.tool_name.as_deref().unwrap_or("unknown");
+            if name == "kj" && block.role == Role::User && block.tool_kind == Some(ToolKind::Builtin) {
+                // A malformed receipt must not expose fields through the generic tool renderer.
+                return block.tool_input.as_deref().and_then(format_structured_kj)
+                    .unwrap_or_else(|| name.to_string());
+            }
             // For shell commands, show just the code value
             // For other tools, show "ToolName: primary_arg" on one line
             if let Some(ref input_str) = block.tool_input

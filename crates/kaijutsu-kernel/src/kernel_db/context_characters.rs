@@ -774,6 +774,14 @@ impl KernelDb {
         Ok(self.get_character(principal_id)?.filter(|sheet| sheet.root).and_then(|sheet| sheet.root_ctx))
     }
 
+    /// Whether `context` is the current console performed by this live person.
+    pub fn owns_live_root_console(&self, principal: PrincipalId, context: ContextId) -> KernelDbResult<bool> {
+        Ok(self.get_character(principal)?.is_some_and(|sheet| sheet.is_live_root() && sheet.root_ctx == Some(context))
+            && self.get_context(context)?.is_some_and(|row| {
+                row.performer == Some(principal) && row.archived_at.is_none() && row.concluded_at.is_none()
+            }))
+    }
+
     /// Whether `context` is some character's root console: the context
     /// `characters.root_ctx` names.
     pub fn is_root_console(&self, context: ContextId) -> KernelDbResult<bool> {

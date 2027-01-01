@@ -1222,7 +1222,9 @@ interface UiKernel {
   prompt @6 (request :LlmRequest, trace :Common.TraceContext) -> (promptId :Text);
 
   # Context roster, join, label lookup, principal-scoped window view
-  listContexts @7 (trace :Common.TraceContext) -> (contexts :List(ContextHandleInfo));
+  # ownRootConsoleId: 16-byte ContextId, only for the caller's live, listed
+  # root console. Empty means unavailable. This is metadata, not authority.
+  listContexts @7 (trace :Common.TraceContext) -> (contexts :List(ContextHandleInfo), ownRootConsoleId :Data);
   joinContext @8 (contextId :Data, instance :Text, trace :Common.TraceContext) -> (contextId :Data);
   getContextId @9 (trace :Common.TraceContext) -> (id :Data, label :Text);
   resolveContextLabel @10 (label :Text, trace :Common.TraceContext) -> (found :Bool, info :ContextHandleInfo);

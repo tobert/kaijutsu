@@ -103,7 +103,11 @@ pub async fn run(
     if kitty_enabled {
         app.kitty = crate::kitty::KittyStore::enabled(crate::kitty::query_cell_pixels());
     }
-    app.set_contexts(bridge.list_contexts().await?);
+    // Subscribe before the first listing so a reconnect during startup can
+    // invalidate that snapshot. The bus also drops hydrate events without a receiver.
+    let server_events = bridge.actor().subscribe_events();
+    let (contexts, own_root_console_id) = bridge.list_contexts_with_root().await?;
+    app.set_context_listing(contexts, own_root_console_id);
     // Best-effort: slash completion starts empty until a later poll fills it in.
     app.kj_catalog = bridge.kj_command_catalog(start.id).await.unwrap_or_default();
     match bridge.actor().get_config("theme.toml".to_string()).await {
@@ -113,11 +117,6 @@ pub async fn run(
         },
         Err(err) => tracing::debug!(%err, "theme.toml unavailable on startup; using default palette"),
     }
-
-    // Subscribed before the first hydrate, not inside the loop: the actor's
-    // kernel-wide event bus drops an event it has no receiver for, and the
-    // hydrate itself produces a burst of them.
-    let server_events = bridge.actor().subscribe_events();
 
     let (feed_tx, feed_rx) = mpsc::channel::<TaggedFeed>(256);
     // Comfortably more than a round has answers to give — the ACTIVE ring
@@ -354,7 +353,11 @@ async fn event_loop(
 ) -> Result<()> {
     let mut ls = LoopState::new(bridge)?;
 
-    app.connection = Some(bridge.actor().current_status());
+    let connection = bridge.actor().current_status();
+    if !matches!(connection, kaijutsu_client::ConnectionStatus::Connected { .. }) {
+        app.invalidate_own_root_console();
+    }
+    app.connection = Some(connection);
 
     while !app.quit {
         // A task the loop never joins panicked (`TASK_PANIC`, set by the
@@ -664,6 +667,7 @@ mod tests {
         }
         for call in [
             "list_contexts(",
+            "list_contexts_with_root(",
             "list_tracks(",
             "get_ask(",
             "list_asks(",

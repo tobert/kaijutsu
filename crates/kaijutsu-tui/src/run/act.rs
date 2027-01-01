@@ -25,6 +25,8 @@ use super::seat::{apply_kj_completion, close_and_demote, handle_colon_line, inte
 use super::surfaces::act_open_diff;
 use super::terminal::{TermLock, write_osc52};
 
+const CONSOLE_UNAVAILABLE: &str = "your root console is unavailable";
+
 /// Route one key to the open picker, then act on its [`PickerOutcome`].
 /// Placement verbs run quiet: they are UI gestures, not tool calls in the
 /// row's transcript. One that ran marks the roster changed (`App::roster_changed`)
@@ -65,6 +67,8 @@ pub(super) async fn handle_picker_key(
             app.overlay.close();
             switch_seat(bridge, app, id, feeds).await;
         }
+        PickerOutcome::SwitchConsole(id) => switch_console(bridge, app, Some(id), feeds).await,
+        PickerOutcome::ConsoleUnavailable => app.note(CONSOLE_UNAVAILABLE),
         PickerOutcome::Placement { context_id, argv } => match bridge.execute_kj_quiet(app.current.unwrap_or(context_id), argv).await {
             // A latch exits 2; its message is the command that confirms it.
             Ok(result) if result.latch.is_some() => {
@@ -86,6 +90,19 @@ pub(super) async fn handle_picker_key(
         },
     }
     Ok(())
+}
+
+async fn switch_console(bridge: &KernelBridge, app: &mut App, expected: Option<kaijutsu_types::ContextId>, feeds: &mut Feeds) {
+    // A picker outcome may come from rows built before a listing changed.
+    let target = crate::picker::live_own_root_console(&app.contexts, app.own_root_console_id);
+    let Some(id) = target.filter(|id| expected.is_none_or(|expected| expected == *id)) else {
+        app.note(CONSOLE_UNAVAILABLE);
+        return;
+    };
+    app.overlay.close();
+    if app.current != Some(id) {
+        switch_seat(bridge, app, id, feeds).await;
+    }
 }
 
 /// Route one key to the open full-screen message board browser and record
@@ -345,6 +362,7 @@ pub(super) async fn act(
             Some(id) => switch_seat(bridge, app, id, feeds).await,
             None => app.note(format!("no context on seat {n}")),
         },
+        Intent::SwitchConsole => switch_console(bridge, app, None, feeds).await,
         Intent::StepSeat(step) => match app.seat_neighbor(step) {
             Some(id) => switch_seat(bridge, app, id, feeds).await,
             None => app.note("no seats"),
@@ -685,21 +703,27 @@ async fn compose_key(
         return Ok(());
     }
     if action.submit {
-        if app.compose.text().trim().is_empty() {
+        let text = app.compose.text();
+        if text.trim().is_empty() {
             return Ok(());
         }
         tracing::debug!(context = %ctx.short(), "submitting the draft");
-        // Capture the edge as it stood before `mark_submitted` / `reset`.
-        let edge = app.views.get(&ctx).and_then(|view| view.edge());
+        let own_root = crate::picker::live_own_root_console(&app.contexts, app.own_root_console_id) == Some(ctx);
         // A person's context runs its draft as shell and starts no turn.
         let info = app.current_info();
-        let is_shell = info.is_some_and(|info| info.performed_by_person);
+        let is_shell = own_root || info.is_some_and(|info| info.performed_by_person);
         // Read liveness before this submit can mark its own turn running.
         let was_running_model = info.is_some_and(|info| !info.archived && info.performer.is_some() && !is_shell)
             && app.context_running(ctx);
-        // The kernel snapshots its own copy of the draft, so the submit queues
-        // behind every keystroke still on the wire.
-        match app.drafts.submit(ctx, edge).await {
+        // Both routes queue behind edits. On Console the kernel compares its
+        // retained draft with the text the person saw when pressing Enter.
+        let result = if own_root {
+            app.drafts.submit_shell_draft(ctx, text).await
+        } else {
+            let edge = app.views.get(&ctx).and_then(|view| view.edge());
+            app.drafts.submit(ctx, edge).await
+        };
+        match result {
             Ok(block_id) => {
                 app.mark_submitted(block_id);
                 app.compose.reset();
@@ -736,7 +760,7 @@ enum OverFullScreen {
 fn chord_over_full_screen(intent: &Intent) -> OverFullScreen {
     match intent {
         Intent::Ignored | Intent::LegendChanged | Intent::SwitchSeat(_) | Intent::StepSeat(_)
-        | Intent::LastContext => OverFullScreen::Run,
+        | Intent::LastContext | Intent::SwitchConsole => OverFullScreen::Run,
         Intent::InputKey(key) => OverFullScreen::ToSurface(*key),
         _ => OverFullScreen::Hold,
     }
@@ -1001,6 +1025,82 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn compose_enter_uses_only_the_validated_own_root_console_route() {
+        use kaijutsu_client::{DraftEdit, DraftSink, draft_outbox};
+        use kaijutsu_types::{BlockId, InputEdge, PrincipalId};
+
+        const TEXT: &str = "  echo 'café' | cat ";
+        struct Route {
+            block: BlockId,
+            console: bool,
+            refuse: bool,
+        }
+        impl DraftSink for Route {
+            async fn edit(&self, _: ContextId, _: &DraftEdit) -> Result<u64, String> {
+                panic!("Enter must not rewrite the draft");
+            }
+
+            async fn submit(&self, ctx: ContextId, _: Option<InputEdge>) -> Result<BlockId, String> {
+                assert!(!self.console, "console submit must not fall back to UI");
+                assert_eq!(ctx, self.block.context_id);
+                Ok(self.block)
+            }
+
+            async fn submit_shell_draft(&self, ctx: ContextId, expected_text: String) -> Result<BlockId, String> {
+                assert!(self.console, "only the caller's own root may use the console route");
+                assert_eq!(ctx, self.block.context_id);
+                assert_eq!(expected_text, TEXT);
+                if self.refuse { Err("Draft changed; nothing was run".into()) } else { Ok(self.block) }
+            }
+
+            async fn read(&self, _: ContextId) -> Result<String, String> {
+                panic!("Enter must compare against the displayed draft, not read it back");
+            }
+        }
+
+        let mut context = crate::picker::tests::ctx("console");
+        context.is_root_console = true;
+        context.performed_by_person = true;
+        let id = context.id;
+        let block = BlockId::new(id, PrincipalId::new(), 1);
+        let mut archived = context.clone();
+        archived.archived = true;
+        let mut not_root = context.clone();
+        not_root.is_root_console = false;
+        for (row, own_root, console, refuse) in [
+            (Some(&context), Some(id), true, false),
+            (Some(&context), Some(id), true, true),
+            (Some(&context), Some(ContextId::new()), false, false),
+            (Some(&context), None, false, false),
+            (None, Some(id), false, false),
+            (Some(&archived), Some(id), false, false),
+            (Some(&not_root), Some(id), false, false),
+        ] {
+            let mut app = App::new("player");
+            app.current = Some(id);
+            app.own_root_console_id = own_root;
+            app.contexts.extend(row.cloned());
+            app.compose = crate::compose::Compose::over(TEXT);
+            let (drafts, writer, _landed) = draft_outbox::channel(Route { block, console, refuse });
+            app.drafts = drafts;
+            let bridge = KernelBridge::never_answers_for_test();
+            let (mut feeds, _hydrated) = feeds_for_test();
+            let enter = KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+            let term_lock = TermLock::default();
+            tokio::pin!(writer);
+            tokio::select! {
+                result = compose_key(&bridge, &mut app, enter, &mut feeds, &term_lock) => result.unwrap(),
+                _ = &mut writer => panic!("the draft writer stopped before acknowledging submit"),
+            }
+            if row.is_some() {
+                assert!(!app.turn_running(id), "a shell draft does not start a model turn");
+            }
+            assert_eq!(app.compose.text(), if refuse { TEXT } else { "" });
+            assert_eq!(app.notice(), refuse.then_some("submit failed: Draft changed; nothing was run"));
+        }
+    }
+
     /// A refused submit leaves the draft as typed and marks nothing, so the
     /// kernel's copy is still the draft to read.
     #[test]
@@ -1042,6 +1142,7 @@ mod tests {
         );
         assert_eq!(chord_over_full_screen(&Intent::LegendChanged), OverFullScreen::Run);
         assert_eq!(chord_over_full_screen(&Intent::SwitchSeat(3)), OverFullScreen::Run);
+        assert_eq!(chord_over_full_screen(&Intent::SwitchConsole), OverFullScreen::Run);
         assert_eq!(chord_over_full_screen(&Intent::LastContext), OverFullScreen::Run);
         assert_eq!(chord_over_full_screen(&Intent::InputKey(literal)), OverFullScreen::ToSurface(literal));
         assert_eq!(chord_over_full_screen(&Intent::TogglePicker), OverFullScreen::Hold);
@@ -1596,11 +1697,19 @@ mod tests {
         let a = app.current.expect("selected context");
         let b = ContextId::new();
         watched(&mut app, b);
+        let mut console = crate::picker::tests::ctx("home");
+        console.id = b;
+        console.is_root_console = true;
+        let mut ordinary = crate::picker::tests::ctx("draft");
+        ordinary.id = a;
+        app.set_context_listing(vec![ordinary, console], Some(b));
         let bridge = KernelBridge::never_answers_for_test();
         let (mut feeds, _hydrated) = feeds_for_test();
         let term_lock = TermLock::default();
         let mut keys = KeyState::new();
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let prefix = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let c = press(KeyCode::Char('c'));
         app.compose.load_draft("draft");
         app.compose.press(press(KeyCode::Char('a')));
         act(&bridge, &mut app, &mut keys, press(KeyCode::PageUp), &mut feeds, &term_lock, width)
@@ -1613,10 +1722,51 @@ mod tests {
         app.drafts = drafts;
         tokio::select! {
             () = async {
-                switch_seat(&bridge, &mut app, b, &mut feeds).await;
+                app.invalidate_own_root_console();
+                for key in [prefix, c] {
+                    act(&bridge, &mut app, &mut keys, key, &mut feeds, &term_lock, width).await.unwrap();
+                }
+                assert_eq!(app.current, Some(a));
+                let unavailable = app.notice().expect("the direct chord explains the missing console").to_owned();
+                assert_eq!(unavailable, "your root console is unavailable");
+
+                act(&bridge, &mut app, &mut keys, prefix, &mut feeds, &term_lock, width).await.unwrap();
+                act(&bridge, &mut app, &mut keys, press(KeyCode::Char('"')), &mut feeds, &term_lock, width).await.unwrap();
+                assert!(app.overlay.picker().is_some());
+                handle_picker_key(&bridge, &mut app, c, false, &mut feeds).await.unwrap();
+                assert_eq!(app.current, Some(a));
+                assert!(app.overlay.picker().is_some());
+                assert_eq!(app.notice(), Some(unavailable.as_str()), "a picker with no console row explains why c did not switch");
+
+                app.own_root_console_id = Some(b);
+                app.refresh_picker(0);
+                app.own_root_console_id = None;
+                handle_picker_key(&bridge, &mut app, c, false, &mut feeds).await.unwrap();
+                assert_eq!(app.current, Some(a), "a stale picker cannot switch after root invalidation");
+                assert!(app.overlay.picker().is_some());
+                app.own_root_console_id = Some(b);
+                handle_picker_key(&bridge, &mut app, c, false, &mut feeds).await.unwrap();
+                assert_eq!(app.current, Some(b));
+                assert!(!app.overlay.is_open());
                 assert!(app.following(), "the other context stays on its tail");
                 assert_eq!(app.compose.text(), "other draft");
-                switch_seat(&bridge, &mut app, a, &mut feeds).await;
+
+                app.compose.press(press(KeyCode::Char('a')));
+                for key in [prefix, c] {
+                    act(&bridge, &mut app, &mut keys, key, &mut feeds, &term_lock, width).await.unwrap();
+                }
+                assert_eq!(app.compose.mode_banner(), "-- INSERT --", "an already-current console does not reload the draft");
+                assert_eq!(app.previous, Some(a));
+                for key in [prefix, prefix] {
+                    act(&bridge, &mut app, &mut keys, key, &mut feeds, &term_lock, width).await.unwrap();
+                }
+                for key in [prefix, c] {
+                    act(&bridge, &mut app, &mut keys, key, &mut feeds, &term_lock, width).await.unwrap();
+                }
+                assert_eq!(app.current, Some(b), "the direct chord switches from another context");
+                for key in [prefix, prefix] {
+                    act(&bridge, &mut app, &mut keys, key, &mut feeds, &term_lock, width).await.unwrap();
+                }
             } => {}
             () = writer => panic!("draft writer stopped before switching back"),
         }

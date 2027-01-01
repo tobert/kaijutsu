@@ -44,6 +44,7 @@ pub struct Row {
     /// Exact `Ctrl+A` digit. `None` for overflow Recent rows and the horizon.
     pub digit: Option<usize>,
     pub pinned: bool,
+    own_root_console: bool,
     session: bool,
     held: bool,
     model: Option<String>,
@@ -138,6 +139,7 @@ fn row_from(info: &ContextInfo, digit: Option<usize>, inputs: &PickerInputs<'_>)
     });
     Row {
         context_id: info.id,
+        own_root_console: false,
         digit,
         pinned: digit.is_some_and(|n| info.pinned_slot.map(usize::from) == Some(n)),
         session: info.is_mcp_session || info.label.starts_with("handoff/") || info.label.starts_with("score-"),
@@ -356,6 +358,8 @@ pub enum Outcome {
     None,
     Dismiss,
     Switch(ContextId),
+    SwitchConsole(ContextId),
+    ConsoleUnavailable,
     OpenTopic(String),
     /// Run on the attachment, but target the selected row by full id.
     Placement { context_id: ContextId, argv: Vec<String> },
@@ -363,6 +367,7 @@ pub enum Outcome {
 
 pub struct PickerInputs<'a> {
     pub contexts: &'a [ContextInfo],
+    pub own_root_console_id: Option<ContextId>,
     pub tracks: &'a [TrackRow],
     pub activity: &'a HashSet<ContextId>,
     pub asks: &'a HashSet<ContextId>,
@@ -475,8 +480,11 @@ impl RosterItem<'_> {
 
     fn marker(self) -> String {
         match self {
-            Self::Context(r) if r.pinned => format!("{}◆", r.digit.expect("a pin has a digit")),
-            Self::Context(r) => r.digit.map_or_else(|| "· ".into(), |n| format!("{n} ")),
+            Self::Context(r) => {
+                let digit = r.digit.map(|n| if r.pinned { format!("{n}◆") } else { format!("{n} ") });
+                if r.own_root_console { format!("c {}", digit.as_deref().unwrap_or("")) }
+                else { digit.unwrap_or_else(|| "· ".into()) }
+            }
             Self::Guardian(_) => "⚖ ".into(),
             Self::Track(r) if r.playing => "▮ ".into(),
             Self::Track(_) => "▯ ".into(),
@@ -532,6 +540,10 @@ fn retain_order(order: &mut Vec<ContextId>, current: &[ContextId]) {
     order.extend(current.iter().copied().filter(|id| !existing.contains(id)));
 }
 
+pub(crate) fn live_own_root_console(contexts: &[ContextInfo], projected: Option<ContextId>) -> Option<ContextId> {
+    projected.filter(|id| contexts.iter().any(|c| c.id == *id && c.is_root_console && !c.archived && c.concluded_at.is_none()))
+}
+
 impl PickerModel {
     pub fn build(inputs: &PickerInputs<'_>) -> Self {
         let placement = kaijutsu_client::rank::assign_placement(inputs.contexts);
@@ -540,9 +552,21 @@ impl PickerModel {
             .chain(&placement.rings[Band::Recent.index()])
             .map(|id| row_from(by_id[id], placement.digit(id), inputs))
             .collect();
+        let own_root = live_own_root_console(inputs.contexts, inputs.own_root_console_id);
+        let mut horizon: Vec<_> = placement.horizon.iter().map(|id| row_from(by_id[id], None, inputs)).collect();
+        // Keep the shared rank's digits. A live console beyond its browsing
+        // cutoff belongs in the main picker too, but gains no numeric alias.
+        if let Some(id) = own_root {
+            if let Some(row) = roster.iter_mut().find(|r| r.context_id == id) {
+                row.own_root_console = true;
+            } else if let Some(index) = horizon.iter().position(|r| r.context_id == id) {
+                let mut row = horizon.remove(index);
+                row.own_root_console = true;
+                roster.push(row);
+            }
+        }
         roster.sort_by_key(|r| r.digit.unwrap_or(usize::MAX));
-        let fluid_order: Vec<_> = roster.iter().filter(|r| !r.pinned).map(|r| r.context_id).collect();
-        let horizon = placement.horizon.iter().map(|id| row_from(by_id[id], None, inputs)).collect();
+        let fluid_order: Vec<_> = roster.iter().filter(|r| !r.pinned && !r.own_root_console).map(|r| r.context_id).collect();
         let mut model = Self {
             roster,
             horizon,
@@ -606,7 +630,9 @@ impl PickerModel {
     fn order_roster(&mut self) {
         let place: HashMap<_, _> = self.fluid_order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         self.roster.sort_by_key(|r| {
-            if r.pinned { (false, r.digit.unwrap_or(usize::MAX)) } else { (true, place[&r.context_id]) }
+            if r.own_root_console { (0, 0) }
+            else if r.pinned { (1, r.digit.unwrap_or(usize::MAX)) }
+            else { (2, place[&r.context_id]) }
         });
     }
 
@@ -722,7 +748,7 @@ impl PickerModel {
     }
 
     fn folded(&self, row: &Row) -> bool {
-        row.session && !row.pinned && !row.running && !row.ask
+        row.session && !row.own_root_console && !row.pinned && !row.running && !row.ask
     }
 
     fn matches_row(&self, row: &Row) -> bool {
@@ -788,6 +814,7 @@ impl PickerModel {
             return self.selected_topic().map_or(Outcome::None, |t| Outcome::OpenTopic(t.id.clone()));
         }
         match self.selected_item() {
+            Some(RosterItem::Context(r)) if r.own_root_console => Outcome::SwitchConsole(r.context_id),
             Some(RosterItem::Context(r)) => Outcome::Switch(r.context_id),
             Some(RosterItem::Track(t)) => Outcome::Switch(t.score_context_id),
             Some(RosterItem::Guardian(g)) => {
@@ -823,7 +850,6 @@ impl PickerModel {
         let sub = match verb {
             'p' if !row.pinned => "promote",
             'd' => "demote",
-            'c' => "conclude",
             'a' => "archive",
             'Z' if row.paused => "resume",
             'Z' => "pause",
@@ -897,7 +923,7 @@ impl PickerModel {
         use std::cmp::Reverse;
         let selected = self.selected_item().map(RosterItem::key);
         self.sort = self.sort.next();
-        let mut rows: Vec<_> = self.roster.iter().filter(|r| !r.pinned).collect();
+        let mut rows: Vec<_> = self.roster.iter().filter(|r| !r.pinned && !r.own_root_console).collect();
         match self.sort {
             Sort::Sticky => self.fluid_order.clone_from(&self.initial_order),
             sort => {
@@ -947,7 +973,7 @@ impl PickerModel {
             return Outcome::None;
         }
         if !chord && !self.filter_editing {
-            if let KeyCode::Char(v @ ('p' | 'd' | 'Z' | 'a' | 'c')) = key.code {
+            if let KeyCode::Char(v @ ('p' | 'd' | 'Z' | 'a')) = key.code {
                 return self.placement(v);
             }
         }
@@ -992,6 +1018,10 @@ impl PickerModel {
                     self.follow(selected);
                 }
                 KeyCode::Char('P') => self.pin_target = self.selected_row().map(|r| (r.context_id, r.label.clone())),
+                KeyCode::Char('c') if !self.horizon_open && self.focus == Focus::Roster => {
+                    return self.roster.iter().find(|r| r.own_root_console)
+                        .map_or(Outcome::ConsoleUnavailable, |r| Outcome::SwitchConsole(r.context_id));
+                }
                 KeyCode::Char(c) if c.is_ascii_digit() && !self.horizon_open && self.focus == Focus::Roster => {
                     // Keep the prefix and the dashboard on the same digit mapping,
                     // even when a filter or a fold hides the row.
@@ -1048,6 +1078,138 @@ pub(crate) mod tests {
     use crossterm::event::KeyModifiers;
     use crate::present::Palette;
     use kaijutsu_types::{BlockId, BlockSnapshotBuilder, PrincipalId};
+
+    fn console_roster() -> [ContextInfo; 3] {
+        let mut own = promoted("home", 1_000);
+        own.is_root_console = true;
+        own.performed_by_person = true;
+        own.pinned_slot = Some(7);
+        let mut other = ctx("neighbor");
+        other.is_root_console = true;
+        other.performed_by_person = true;
+        let mut namesake = promoted("console", 1_000);
+        namesake.pinned_slot = Some(0);
+        [own, other, namesake]
+    }
+
+    fn with_root_inputs(rows: &[ContextInfo; 3], root: Option<ContextId>, build: impl FnOnce(&PickerInputs<'_>) -> PickerModel) -> PickerModel {
+        build(&PickerInputs {
+            contexts: rows,
+            own_root_console_id: root,
+            tracks: &[],
+            activity: &HashSet::new(),
+            asks: &HashSet::new(),
+            headlines: &HashMap::new(),
+            tails: &PickerTails::new(),
+            current: Some(rows[2].id),
+            now_millis: 5_000,
+        })
+    }
+
+    fn built_with_root(rows: &[ContextInfo; 3], root: Option<ContextId>) -> PickerModel {
+        with_root_inputs(rows, root, PickerModel::build)
+    }
+
+    #[test]
+    fn picker_c_reaches_the_own_root_without_changing_numbered_aliases() {
+        let rows = console_roster();
+        let mut model = built_with_root(&rows, Some(rows[0].id));
+        assert_eq!(model.selected_context(), Some(rows[2].id));
+        assert_eq!(key(&mut model, KeyCode::Enter), Outcome::Switch(rows[2].id));
+        assert_eq!(key(&mut model, KeyCode::Char('0')), Outcome::Switch(rows[2].id));
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "console");
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(model.selected_context(), Some(rows[2].id));
+        assert_eq!(key(&mut model, KeyCode::Char('7')), Outcome::Switch(rows[0].id));
+        assert_eq!(key(&mut model, KeyCode::Char('c')), Outcome::SwitchConsole(rows[0].id));
+    }
+
+    #[test]
+    fn picker_c_never_targets_a_namesake_or_other_root_when_own_root_is_unavailable() {
+        let rows = console_roster();
+        for root in [None, Some(ContextId::new()), Some(rows[2].id)] {
+            let mut model = built_with_root(&rows, root);
+            assert_eq!(model.selected_context(), Some(rows[2].id));
+            assert_eq!(key(&mut model, KeyCode::Char('c')), Outcome::ConsoleUnavailable);
+            assert_eq!(key(&mut model, KeyCode::Enter), Outcome::Switch(rows[2].id));
+        }
+    }
+
+    #[test]
+    fn refreshed_picker_moves_c_to_the_new_root_without_losing_the_selected_id() {
+        let rows = console_roster();
+        let mut model = built_with_root(&rows, Some(rows[0].id));
+        key(&mut model, KeyCode::Home);
+        assert_eq!(model.selected_context(), Some(rows[0].id));
+        assert_eq!(key(&mut model, KeyCode::Enter), Outcome::SwitchConsole(rows[0].id));
+
+        let mut rotated = rows.clone();
+        rotated[0].is_root_console = false;
+        let mut model = with_root_inputs(&rotated, Some(rotated[1].id), |inputs| model.refreshed(inputs));
+        assert_eq!(model.selected_context(), Some(rows[0].id));
+        assert_eq!(key(&mut model, KeyCode::Enter), Outcome::Switch(rows[0].id));
+        assert_eq!(key(&mut model, KeyCode::Char('c')), Outcome::SwitchConsole(rows[1].id));
+        let mut model = with_root_inputs(&rotated, None, |inputs| model.refreshed(inputs));
+        assert_eq!(key(&mut model, KeyCode::Char('c')), Outcome::ConsoleUnavailable);
+    }
+
+    #[test]
+    fn a_live_root_beyond_the_main_rank_has_only_the_console_address() {
+        let mut rows = console_roster();
+        rows[0].pinned_slot = None;
+        rows[0].promoted_at = None;
+        rows[0].demoted_at = Some(2_000);
+        let mut model = built_with_root(&rows, Some(rows[0].id));
+        let root = model.roster.iter().find(|r| r.context_id == rows[0].id).expect("own root row");
+        assert_eq!(root.digit, None);
+        assert!(!model.horizon.iter().any(|r| r.context_id == rows[0].id));
+        assert_eq!(key(&mut model, KeyCode::Char('c')), Outcome::SwitchConsole(rows[0].id));
+
+        let model = with_root_inputs(&rows, None, |inputs| model.refreshed(inputs));
+        assert!(!model.roster.iter().any(|r| r.context_id == rows[0].id));
+        assert!(model.horizon.iter().any(|r| r.context_id == rows[0].id));
+    }
+
+    #[test]
+    fn picker_c_is_text_in_filter_and_inactive_in_pin_prompt_or_boards() {
+        let rows = console_roster();
+        let mut model = built_with_root(&rows, Some(rows[0].id));
+        key(&mut model, KeyCode::Char('/'));
+        assert_eq!(key(&mut model, KeyCode::Char('c')), Outcome::None);
+        assert_eq!(model.filter, "c");
+        key(&mut model, KeyCode::Esc);
+        key(&mut model, KeyCode::Char('P'));
+        assert_eq!(key(&mut model, KeyCode::Char('c')), Outcome::None);
+        key(&mut model, KeyCode::Tab);
+        assert_eq!(key(&mut model, KeyCode::Char('c')), Outcome::None);
+        key(&mut model, KeyCode::BackTab);
+        assert_eq!(model.selected_context(), Some(rows[2].id));
+    }
+
+    #[test]
+    fn picker_draws_only_the_own_root_with_c_and_its_pin() {
+        let rows = console_roster();
+        let model = built_with_root(&rows, Some(rows[0].id));
+        let screen = drawn(&model, Some(rows[2].id), None, 60, 16);
+        let roster: Vec<_> = screen.iter().skip(1).take_while(|line| !line.starts_with('─')).collect();
+        let row = |label: &str| {
+            let matches: Vec<_> = roster.iter().filter_map(|line| line.split_once(label)).collect();
+            assert_eq!(matches.len(), 1, "expected one row for {label}: {screen:?}");
+            matches[0].0
+        };
+        let has_c = |marker: &str| marker.split(|c: char| !c.is_alphanumeric()).any(|key| key == "c");
+        let own_marker = row("home");
+        assert!(own_marker.contains("7◆"), "the explicit pin stays visible: {screen:?}");
+        assert!(has_c(own_marker), "the console address stays visible at narrow widths: {screen:?}");
+        let other_marker = row("neighbor");
+        let ordinary_marker = row("console");
+        assert!(!has_c(other_marker), "the other root does not have the console address: {screen:?}");
+        assert!(!has_c(ordinary_marker), "the label does not give a row the console address: {screen:?}");
+        let col = crate::width::display_width(own_marker);
+        assert_eq!(col, crate::width::display_width(ordinary_marker), "the c and numbered aliases share the same body column as the adjacent pin: {screen:?}");
+        assert_eq!(col, crate::width::display_width(other_marker), "the unpinned row body aligns too: {screen:?}");
+    }
 
     #[test]
     fn capital_p_captures_a_digit_instead_of_switching_contexts() {
@@ -1300,7 +1462,7 @@ pub(crate) mod tests {
         )) }, 5_000);
         let tracks = [track("loop", ctx.id)];
         let mut model = PickerModel::build(&PickerInputs {
-            contexts: std::slice::from_ref(&ctx), tracks: &tracks, activity: &HashSet::new(), asks: &HashSet::new(),
+            contexts: std::slice::from_ref(&ctx), own_root_console_id: None, tracks: &tracks, activity: &HashSet::new(), asks: &HashSet::new(),
             headlines: &HashMap::new(), tails: &tails, current: Some(ctx.id), now_millis: 5_000,
         });
         let screen = |m: &PickerModel| drawn_with_detail(m, Some(ctx.id), Some(&ctx), None, 120, 24).join("\n");
@@ -1427,6 +1589,7 @@ pub(crate) mod tests {
     ) -> PickerModel {
         PickerModel::build(&PickerInputs {
             contexts,
+            own_root_console_id: None,
             tracks,
             activity: &HashSet::new(),
             asks,
@@ -1440,6 +1603,7 @@ pub(crate) mod tests {
     fn refresh(model: &PickerModel, contexts: &[ContextInfo], tracks: &[TrackRow], now_millis: u64) -> PickerModel {
         model.refreshed(&PickerInputs {
             contexts,
+            own_root_console_id: None,
             tracks,
             activity: &HashSet::new(),
             asks: &HashSet::new(),
@@ -2024,6 +2188,7 @@ pub(crate) mod tests {
         let asks: HashSet<ContextId> = [a.id].into();
         let model = PickerModel::build(&PickerInputs {
             contexts: std::slice::from_ref(&a),
+            own_root_console_id: None,
             tracks: &[],
             activity: &HashSet::new(),
             asks: &asks,
@@ -2079,16 +2244,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn picker_has_no_conclude_key_and_archive_confirms_the_same_id() {
+        let rows = console_roster();
+        let id = rows[2].id;
+        let mut model = built_with_root(&rows, Some(rows[0].id));
+        assert_eq!(key(&mut model, KeyCode::Char('C')), Outcome::None);
+        let mut argv = vec!["context".into(), "archive".into(), id.to_hex()];
+        assert_eq!(key(&mut model, KeyCode::Char('a')), Outcome::Placement { context_id: id, argv: argv.clone() });
+        model.latched();
+        argv.push("--confirm".into());
+        assert_eq!(key(&mut model, KeyCode::Char('a')), Outcome::Placement { context_id: id, argv });
+    }
+
+    #[test]
     fn placement_verbs_work_on_the_horizon_row() {
         let (mut model, _, gone) = with_one_in_the_horizon();
         key(&mut model, KeyCode::Char('h'));
-        for (verb, sub) in [('p', "promote"), ('d', "demote"), ('Z', "pause"), ('c', "conclude"), ('a', "archive")] {
+        for (verb, sub) in [('p', "promote"), ('d', "demote"), ('Z', "pause"), ('a', "archive")] {
             assert_eq!(
                 key(&mut model, KeyCode::Char(verb)),
                 Outcome::Placement { context_id: gone, argv: vec!["context".into(), sub.into(), gone.to_hex()] },
                 "{verb}"
             );
         }
+        assert_eq!(key(&mut model, KeyCode::Char('c')), Outcome::None);
+        assert_eq!(key(&mut model, KeyCode::Char('C')), Outcome::None);
     }
 
     #[test]
@@ -2482,6 +2662,7 @@ pub(crate) mod tests {
         );
         let mut model = PickerModel::build(&PickerInputs {
             contexts: &[parent.clone(), sibling.clone(), child.clone()],
+            own_root_console_id: None,
             tracks: &[],
             activity: &HashSet::new(),
             asks: &HashSet::new(),

@@ -86,7 +86,7 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "UiKernel", ordinal: 4, method: "vfs", tier: RpcTier::T0, returns_capability: Some("Vfs"), callback: None, notes: "returns Vfs capability" },
     RpcInventoryEntry { interface: "UiKernel", ordinal: 5, method: "getToolSchemas", tier: RpcTier::T2, returns_capability: None, callback: None, notes: "joined context + may_read + own_seat/owner (#8)" },
     RpcInventoryEntry { interface: "UiKernel", ordinal: 6, method: "prompt", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "FacadeReq::SubmitInput (#17)" },
-    RpcInventoryEntry { interface: "UiKernel", ordinal: 7, method: "listContexts", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "hidden_contexts filter" },
+    RpcInventoryEntry { interface: "UiKernel", ordinal: 7, method: "listContexts", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "hidden_contexts filter; own listed live root for verified user key" },
     RpcInventoryEntry { interface: "UiKernel", ordinal: 8, method: "joinContext", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read before join/heal (#7)" },
     RpcInventoryEntry { interface: "UiKernel", ordinal: 9, method: "getContextId", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read on active context (#7)" },
     RpcInventoryEntry { interface: "UiKernel", ordinal: 10, method: "resolveContextLabel", tier: RpcTier::T1, returns_capability: None, callback: None, notes: "may_read opaque found=false (#1)" },
@@ -142,6 +142,7 @@ pub const RPC_INVENTORY: &[RpcInventoryEntry] = &[
     RpcInventoryEntry { interface: "Console", ordinal: 8, method: "assistSubmit", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
     RpcInventoryEntry { interface: "Console", ordinal: 9, method: "assistDecide", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_proposal" },
     RpcInventoryEntry { interface: "Console", ordinal: 10, method: "assistStop", tier: RpcTier::T3b, returns_capability: None, callback: None, notes: "gate_console" },
+    RpcInventoryEntry { interface: "Console", ordinal: 11, method: "submitShellDraft", tier: RpcTier::T3, returns_capability: None, callback: None, notes: "live own root console + OwnerUserKey + SubmitInput and Shell facades" },
     // ControlWorld (2 active, kaijutsu-control)
     RpcInventoryEntry { interface: "ControlWorld", ordinal: 0, method: "whoami", tier: RpcTier::T0, returns_capability: None, callback: None, notes: "authenticated principal metadata" },
     RpcInventoryEntry { interface: "ControlWorld", ordinal: 1, method: "bindControl", tier: RpcTier::T0, returns_capability: Some("Control"), callback: None, notes: "refuses another PROTOCOL_MAJOR" },
@@ -676,6 +677,25 @@ impl RpcGate {
         })
     }
 
+    fn verify_own_root_console(&self, ctx: ContextId) -> Result<(), WireAdmissionError> {
+        self.verify_live_console_standing()?;
+        let principal = self.connection.borrow().principal;
+        if !matches!(self.kernel.kernel_db.lock().owns_live_root_console(principal, ctx), Ok(true)) {
+            return Err(WireAdmissionError::input_refused());
+        }
+        Ok(())
+    }
+
+    /// Admit only the current console of the person behind this Console channel.
+    pub(crate) async fn admit_console_draft(&self, ctx: ContextId) -> Result<ConsoleDraftGuard, WireAdmissionError> {
+        self.verify_own_root_console(ctx)?;
+        let input = self.admit_owner_input(ctx, FacadeReq::SubmitInput).await?;
+        let policy = self.check_facade(ctx, FacadeReq::Shell).await?
+            .ok_or_else(|| WireAdmissionError::Rpc(capnp::Error::failed("missing shell facade admission".into())))?;
+        self.verify_own_root_console(ctx)?;
+        Ok(ConsoleDraftGuard { input, policy })
+    }
+
     /// T3 guard for `replAttach` / `replInterrupt` / `replReset` (no execution).
     pub(crate) fn admit_repl_owner(&self, ctx: ContextId) -> Result<OwnerInputGuard, WireAdmissionError> {
         self.may_read_context(ctx).map_err(WireAdmissionError::Rpc)?;
@@ -1084,6 +1104,7 @@ pub(crate) struct BlockStream {
 
 /// Narrow read-only handles returned by [`GlobalReadGuard::list_contexts_deps`].
 pub(crate) struct ListContextsDeps {
+    pub(crate) person: Option<PrincipalId>,
     pub(crate) kernel: Arc<Kernel>,
     pub(crate) kernel_db: Arc<parking_lot::Mutex<KernelDb>>,
     pub(crate) semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
@@ -1128,6 +1149,7 @@ impl GlobalReadGuard<'_> {
 
     pub(crate) fn list_contexts_deps(&self) -> ListContextsDeps {
         ListContextsDeps {
+            person: self.reader().is_user_key().then(|| self.gate.connection.borrow().principal),
             kernel: self.gate.kernel.kernel.clone(),
             kernel_db: self.gate.kernel.kernel_db.clone(),
             semantic_index: self.gate.kernel.kj_dispatcher.semantic_index(),
@@ -1915,6 +1937,33 @@ pub(crate) struct OwnerInputGuard {
     principal: PrincipalId,
     session_id: SessionId,
     shell_policy: Option<ShellPolicy>,
+}
+
+pub(crate) struct ConsoleDraftGuard {
+    input: OwnerInputGuard,
+    policy: ShellPolicy,
+}
+
+impl ConsoleDraftGuard {
+    pub(crate) async fn submit(self, expected_text: &str) -> Result<Result<BlockId, kaijutsu_types::Refusal>, capnp::Error> {
+        let OwnerInputGuard { kernel, connection, ctx, principal, .. } = self.input;
+        let draft = kernel.documents.draft_for_submission(ctx, principal)
+            .map_err(|e| capnp::Error::failed(format!("read draft: {e}")))?;
+        let Some(draft) = draft.filter(|draft| draft.content() == expected_text) else {
+            return Ok(Err(kaijutsu_types::Refusal {
+                kind: kaijutsu_types::RefusalKind::Denied,
+                reason: "The console draft does not match the submitted text; nothing ran.".into(),
+                subject: "submitShellDraft".into(),
+                ask: None,
+                remedy: Some("Review the current draft before submitting again.".into()),
+            }));
+        };
+        let submission = crate::rpc::execute_console_draft(draft, ctx, principal, self.policy, &kernel, &connection).await?;
+        Ok(match submission.refusal {
+            None => Ok(submission.command_block_id),
+            Some(refusal) => Err(refusal),
+        })
+    }
 }
 
 impl OwnerInputGuard {

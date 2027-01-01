@@ -198,3 +198,101 @@ fn context_listings_carry_the_person_console_and_session_facts() {
         assert!(resolved.is_mcp_session, "{resolved:?}");
     });
 }
+
+#[test]
+fn context_listing_follows_the_authenticated_persons_root_console_across_rotation() {
+    run_local(|| async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = SshServerConfig::ephemeral(addr.port());
+        register_root_key(addr, config.root_key());
+        let first_name = SshServerConfig::EPHEMERAL_ROOT;
+        let other = PrincipalId::new();
+        let other_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        {
+            let db = kaijutsu_kernel::KernelDb::open(config.data_dir.as_ref().unwrap().join("kernel.db")).unwrap();
+            db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow {
+                principal_id: other,
+                // The ephemeral fixture seeds a person authority for this name.
+                name: "rc-person".into(),
+                created_at: 0,
+                retired_at: None,
+                handoff_ctx: None,
+                root_ctx: None,
+                root: true,
+                rc_dir: Some(kaijutsu_types::paths::PERSON_RC_DIR.into()),
+                console_ctx: None,
+                mcp_hub_ctx: None,
+            }).unwrap();
+            let auth = AuthDb::open(config.auth_db_path.as_ref().unwrap()).unwrap();
+            let fingerprint = auth.add_key(other, other_key.public_key(), Some("second person")).unwrap();
+            assert!(auth.set_key_role(&fingerprint, kaijutsu_server::KeyRole::User).unwrap());
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_local(async move {
+            SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();
+        });
+        let kernel = rx.await.unwrap();
+        let first_client = connect_client(addr).await;
+        let first = first_client.whoami().await.unwrap().principal_id;
+        let (first_handle, _) = first_client.bind_kernel().await.unwrap();
+        let mut ssh = kaijutsu_client::SshClient::new(SshConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            // The SSH login string is not the principal bound to the key.
+            username: first_name.into(),
+            key_source: KeySource::InMemory(Arc::new(other_key)),
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        });
+        let channel = ssh.connect().await.unwrap();
+        let mut other_client = RpcClient::new(channel.into_stream()).await.unwrap();
+        other_client.retain_ssh_session(ssh);
+        assert_eq!(other_client.whoami().await.unwrap().principal_id, other);
+        assert_ne!(first, other);
+        let (other_handle, _) = other_client.bind_kernel().await.unwrap();
+        let root_of = |principal| kernel.kernel_db.lock().root_console(principal).unwrap().unwrap();
+        let first_root = root_of(first);
+        let other_root = root_of(other);
+        assert_ne!(first_root, other_root);
+
+        let words = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        for line in [
+            format!("context create {PERFORMER} --name identity-model-console"),
+            format!("character set {first_name} --console identity-model-console"),
+        ] {
+            let result = first_handle.execute_kj_quiet(first_root, &words(&line)).await.unwrap();
+            assert_eq!(result.exit_code, 0, "kj {line}: {}", result.stderr);
+        }
+        let model_console = first_handle.resolve_context_label("identity-model-console").await.unwrap().unwrap();
+        assert!(model_console.is_console && !model_console.is_root_console);
+        first_handle.join_context(model_console.id, "identity-list-test").await.unwrap();
+        assert_eq!(first_handle.get_context_id().await.unwrap().0, model_console.id);
+
+        let (rows, first_before) = first_handle.list_contexts_with_root().await.unwrap();
+        let (other_rows, other_before) = other_handle.list_contexts_with_root().await.unwrap();
+        for list in [&rows, &other_rows] {
+            for root in [first_root, other_root] {
+                assert!(list.iter().any(|c| c.id == root && c.is_root_console && !c.archived));
+            }
+        }
+        assert!(rows.iter().any(|c| c.id == model_console.id && c.is_console));
+
+        let rotated = first_handle.execute_kj_quiet(first_root, &words(&format!("context rotate {}", first_root.to_hex()))).await.unwrap();
+        assert_eq!(rotated.exit_code, 0, "rotate root console: {}", rotated.stderr);
+        let successor = root_of(first);
+        assert_ne!(successor, first_root);
+        let (rows, first_after) = first_handle.list_contexts_with_root().await.unwrap();
+        let (_, other_after) = other_handle.list_contexts_with_root().await.unwrap();
+        assert!(rows.iter().any(|c| c.id == successor && c.is_root_console && !c.archived));
+        assert!(!rows.iter().any(|c| c.id == first_root && c.is_root_console));
+
+        // Observe all four answers before comparing them, so a missing wire
+        // field does not stop the test before the rotation control runs.
+        assert_eq!(
+            [first_before, other_before, first_after, other_after],
+            [Some(first_root), Some(other_root), Some(successor), Some(other_root)],
+            "each listing names only its SSH principal's current root console",
+        );
+    });
+}

@@ -2374,6 +2374,113 @@ mod input_authority {
         }
     }
 
+    mod shell_draft_gate {
+        use super::*;
+        use kaijutsu_kernel::mcp::{Capability, ContextToolBinding};
+        use kaijutsu_types::{Refusal as WireRefusal, RefusalKind};
+
+        const SOURCE: &str = "echo retained";
+
+        async fn submit_refusal(owner: &KernelHandle, ctx: ContextId) -> WireRefusal {
+            match owner.submit_shell_draft(ctx, SOURCE).await {
+                Err(RpcError::Refused(refusal)) => refusal,
+                other => panic!("expected a typed Console refusal for {ctx}: {other:?}"),
+            }
+        }
+
+        fn footprint(rig: &Rig, ctx: ContextId) -> (u64, usize) {
+            let version = rig.kernel.documents.version(ctx).unwrap();
+            let receipts = rig.kernel.kernel.shell_operations().list_for_context(ctx).unwrap();
+            (version, receipts.len())
+        }
+
+        #[test]
+        fn console_shell_draft_refuses_an_owned_child_and_a_foreign_root() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let owner = rig.session("user").await;
+                let child = rig.ordinary(&owner, "owned-child").await;
+                owner.edit_input(child, 0, SOURCE, 0).await.expect("the owner can edit the child");
+
+                let (other, foreign_root) = rig.second_person("other-person");
+                assert!(rig.kernel.kernel_db.lock().owns_live_root_console(other, foreign_root).unwrap());
+                assert!(rig.kernel.documents.ensure_loaded(foreign_root).unwrap());
+                // Even a matching draft already on disk must not admit a foreign target.
+                rig.kernel.documents.edit_draft(foreign_root, rig.ann, 0, SOURCE, 0).unwrap();
+
+                for ctx in [child, foreign_root] {
+                    let before = footprint(&rig, ctx);
+                    assert_eq!(submit_refusal(&owner, ctx).await, WireRefusal {
+                        kind: RefusalKind::Denied,
+                        reason: "context not found".into(),
+                        subject: String::new(),
+                        ask: None,
+                        remedy: None,
+                    });
+                    assert_eq!(footprint(&rig, ctx), before, "refusal changed the draft or wrote a receipt");
+                }
+
+                // The normal UI shell-submit accepts the same retained draft in the child.
+                let accepted = owner.submit_input(child, true).await.expect("the UI accepts the owner's child draft");
+                assert_eq!(accepted.block_id.context_id, child);
+            });
+        }
+
+        #[test]
+        fn console_shell_draft_rechecks_standing_on_the_held_channel() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let owner = rig.session("user").await;
+                let root = rig.console;
+                owner.join_context(root, "owner-console").await.unwrap();
+                owner.edit_input(root, 0, SOURCE, 0).await.unwrap();
+                assert_eq!(owner.console_assist_status(root).await.unwrap(), AssistState::Unavailable(Refusal::NotConfigured));
+                let before = footprint(&rig, root);
+
+                rig.set_role("user", KeyRole::Unknown);
+                let refusal = submit_refusal(&owner, root).await;
+                assert_eq!(refusal.kind, RefusalKind::Denied);
+                assert_eq!(refusal.subject, "kaijutsu-console");
+                assert_eq!(refusal.reason, "kaijutsu-console standing revoked: requires a live user key");
+                assert_eq!(footprint(&rig, root), before, "refusal changed the draft or wrote a receipt");
+
+                rig.set_role("user", KeyRole::User);
+                let accepted = owner.submit_shell_draft(root, SOURCE).await.expect("the same channel can submit again");
+                assert_eq!(accepted.block_id.context_id, root);
+                assert!(rig.kernel.kernel.shell_operations().list_for_context(root).unwrap().iter()
+                    .any(|row| row.receipt.command_block_id == accepted.block_id && row.source == SOURCE));
+            });
+        }
+
+        #[test]
+        fn console_shell_draft_requires_both_facades_even_on_its_own_root() {
+            run_local(|| async {
+                let rig = Rig::new(vec![]).await;
+                let owner = rig.session("user").await;
+                let root = rig.console;
+                owner.join_context(root, "owner-console").await.unwrap();
+                owner.edit_input(root, 0, SOURCE, 0).await.unwrap();
+                let broker = rig.kernel.kernel.broker();
+                let original = broker.binding(&root).await.expect("the root console's binding");
+
+                for (present, missing) in [("shell", "submit_input"), ("submit_input", "shell_readonly")] {
+                    let mut binding = ContextToolBinding::default();
+                    binding.grant(Capability::Facade(present.into()));
+                    broker.set_binding(root, binding).await.unwrap();
+                    broker.check_facade(&root, present).await.expect("the other facade is effective");
+                    let before = footprint(&rig, root);
+                    let refusal = submit_refusal(&owner, root).await;
+                    assert_eq!(refusal.kind, RefusalKind::FacadeDenied);
+                    assert_eq!(refusal.subject, missing);
+                    assert_eq!(footprint(&rig, root), before, "refusal changed the draft or wrote a receipt");
+                }
+
+                broker.set_binding(root, original).await.unwrap();
+                owner.submit_shell_draft(root, SOURCE).await.expect("both facades admit the retained draft");
+            });
+        }
+    }
+
     /// An enrolled agent key may make and end its own seat under its owner's root
     /// console, and run nothing else there.
     mod seat_bootstrap {
@@ -2387,7 +2494,7 @@ mod input_authority {
             }
 
             /// A second person with their own root console.
-            fn second_person(&self, name: &str) -> (PrincipalId, ContextId) {
+            pub(super) fn second_person(&self, name: &str) -> (PrincipalId, ContextId) {
                 let db = self.kernel.kernel_db.lock();
                 let person = PrincipalId::new();
                 db.insert_character(&CharacterRow {

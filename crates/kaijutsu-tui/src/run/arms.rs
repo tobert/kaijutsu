@@ -252,6 +252,8 @@ pub(super) async fn on_server_event(
         // forget rather than carry a flag nothing will clear.
         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
             app.forget_turn_liveness();
+            app.invalidate_own_root_console();
+            app.refresh_picker(kaijutsu_types::now_millis());
             refresh.wanted = true;
             refresh.interval.reset_immediately();
             // The register writer reads the kernel's copy once queued writes
@@ -279,6 +281,11 @@ pub(super) async fn on_server_event(
     if turn_changed {
         frame.dirty = true;
         picker_stale = true;
+    }
+    if matches!(event, ServerEvent::Reconnected) {
+        app.invalidate_own_root_console();
+        picker_stale = true;
+        frame.dirty = true;
     }
     if matches!(event, ServerEvent::Reconnected)
         || (turn_changed && matches!(event, ServerEvent::TurnCompleted { .. } | ServerEvent::TurnFailed { .. }))
@@ -321,10 +328,12 @@ pub(super) fn on_status_changed(app: &mut App, ls: &mut LoopState) {
     // Leaving `Connected` means the event stream is broken: any
     // turn end that happens before the next subscribe is never
     // seen, so what this client believed is forgotten with it.
-    if !matches!(connection, kaijutsu_client::ConnectionStatus::Connected { .. })
-        && app.forget_turn_liveness()
-    {
-        app.note("kernel connection lost; turn liveness reset");
+    if !matches!(connection, kaijutsu_client::ConnectionStatus::Connected { .. }) {
+        app.invalidate_own_root_console();
+        if app.forget_turn_liveness() {
+            app.note("kernel connection lost; turn liveness reset");
+        }
+        app.refresh_picker(kaijutsu_types::now_millis());
     }
     app.connection = Some(connection);
     // The actor reads the ledger before it reports `Connected`,
@@ -641,12 +650,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turn_liveness_reconnect_requests_a_fresh_listing_even_without_a_known_turn() {
+    async fn reconnect_rejects_an_in_flight_root_listing_and_requests_a_fresh_one() {
         let bridge = KernelBridge::never_answers_for_test();
-        let mut app = App::new("player");
+        let mut app = App::new("person");
+        let mut row = ctx("console");
+        row.is_root_console = true;
+        let root = row.id;
+        app.set_context_listing(vec![row.clone()], Some(root));
+        let epoch = app.listing_epoch();
         let (mut frame, mut refresh) = (frame(), refresh_state());
         on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(ServerEvent::Reconnected)).await;
         assert!(refresh.wanted);
+        assert_eq!(app.own_root_console_id, None);
+        refresh::apply(&mut app, refresh::Refreshed {
+            contexts: Some(vec![row]), own_root_console_id: Some(root), epoch, ..Default::default()
+        });
+        assert_eq!(app.own_root_console_id, None, "a pre-reconnect round cannot restore the hint");
     }
 
     /// With the picker up, a kernel event that moves a row's flag redraws

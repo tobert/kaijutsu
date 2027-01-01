@@ -31,6 +31,7 @@ switch keeps its reading position in copy mode.
 |---|---|
 | `Ctrl+A 0`–`9` | Switch to pinned/fluid roster digit |
 | `Ctrl+A Ctrl+A` | Toggle previous context |
+| `Ctrl+A c` | Switch to your root console |
 | `Ctrl+A "` or `Ctrl+A w` | Toggle Roster & recent Boards dashboard |
 | `Ctrl+A b` | Toggle Neo Boards browser |
 | `Ctrl+A l` | Toggle approval ledger |
@@ -59,8 +60,11 @@ Routine `BlockKind::Trace` blocks stay out of the conversation transcript
 tracks; sticky order for 5 min) and the 20 most recent board topics. `/`
 filters both, `Enter` opens/switches, `z` zooms, `Space` expands preview,
 `v` toggles preview, `s` cycles sort, `m` toggles quiet mirror sessions,
-`h` opens horizon, `Z` pauses/resumes, `a` archives, `c` concludes. Proposed
-timeline views are tracked in [issues.md](issues.md).
+`h` opens horizon, `Z` pauses/resumes, and `a` archives the selected context.
+In the main Roster pane, `c` switches directly to your root console, even
+when a filter hides it. The console has its own row and keeps any numbered
+shortcut. If your console is unavailable, `c` does not switch contexts.
+Proposed timeline views are tracked in [issues.md](issues.md).
 
 ## Placement keys
 

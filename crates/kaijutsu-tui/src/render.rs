@@ -2654,6 +2654,84 @@ mod tests {
         assert!(selected.contains(" ! "), "the ask flag: {selected:?}");
     }
 
+    fn console_kj_call(id: ContextId, input: &str) -> BlockSnapshot {
+        BlockSnapshotBuilder::new(BlockId::new(id, PrincipalId::new(), 1), BlockKind::ToolCall)
+            .role(Role::User)
+            .status(Status::Done)
+            .tool_kind(kaijutsu_types::ToolKind::Builtin)
+            .tool_name("kj")
+            .tool_input(input)
+            .content(input)
+            .build()
+    }
+
+    #[test]
+    fn structured_kj_transcript_shows_command_under_pair_divider() {
+        let (mut app, id) = fixture();
+        let input = serde_json::to_string_pretty(&serde_json::json!({"argv": ["mcp", "restart", "example"]})).unwrap();
+        let call = console_kj_call(id, &input);
+        let mut result = block(id, 2, BlockKind::ToolResult, Role::Tool, Status::Done, "restarted");
+        result.tool_call_id = Some(call.id);
+        snapshot(&mut app, id, vec![call, result]);
+
+        let drawn = text_of(&transcript_window(&mut app, 96, 16));
+        assert!(drawn[0].starts_with("─ ann · kj ─"), "tool divider: {drawn:?}");
+        assert_eq!(&drawn[1..], ["$ kj mcp restart example", "restarted"]);
+    }
+
+    #[test]
+    fn structured_kj_transcript_preserves_literal_arguments_and_raw_history() {
+        let (mut app, id) = fixture();
+        let argv = ["mcp", "restart", "--", "-example", " two words ", "", "true", "a'\"$b\\c", "x\n\t\r\x1b\u{009b}\u{202e}y"];
+        let input = serde_json::to_string_pretty(&serde_json::json!({"argv": argv})).unwrap();
+        let call = console_kj_call(id, &input);
+        let call_id = call.id;
+        snapshot(&mut app, id, vec![call]);
+
+        let drawn = text_of(&transcript_window(&mut app, 120, 16));
+        let stored = app.current_view().unwrap().mirror.block(&call_id).unwrap();
+        assert_eq!(stored.tool_input.as_deref(), Some(input.as_str()));
+        assert_eq!(stored.content, input);
+        assert_eq!(&drawn[1..], [r#"$ kj mcp restart -- '-example' ' two words ' '' 'true' "a'\"\$b\\c" "x\n\t\r\u001b\u009b\u202ey""#]);
+    }
+
+    #[test]
+    fn structured_kj_transcript_hides_malformed_payloads() {
+        for input in [
+            "{not-json: internal-marker\x1b",
+            r#"{"argv":["internal-marker\u001b",17]}"#,
+            r#"{"argv":["mcp","list"],"code":"internal-marker\u009b"}"#,
+        ] {
+            let (mut app, id) = fixture();
+            snapshot(&mut app, id, vec![console_kj_call(id, input)]);
+
+            let drawn = text_of(&transcript_window(&mut app, 96, 16));
+            assert!(drawn[0].starts_with("─ ann · kj ─"), "tool divider: {drawn:?}");
+            assert_eq!(drawn.len(), 1, "malformed input leaves only the divider: {drawn:?}");
+        }
+    }
+
+    #[test]
+    fn structured_kj_transcript_leaves_shell_and_other_tool_calls_alone() {
+        let (mut app, id) = fixture();
+        let mut shell = block(id, 1, BlockKind::ToolCall, Role::User, Status::Done, r#"{"code":"echo '$name'"}"#);
+        shell.tool_input = Some(shell.content.clone());
+        shell.tool_name = Some("shell".into());
+        shell.tool_kind = Some(kaijutsu_types::ToolKind::Shell);
+        let input = r#"{"argv":["one","two words"]}"#;
+        let mut other = block(id, 2, BlockKind::ToolCall, Role::Model, Status::Done, input);
+        other.tool_name = Some("example.inspect".into());
+        other.tool_input = Some(input.into());
+        other.tool_kind = Some(kaijutsu_types::ToolKind::Mcp);
+        snapshot(&mut app, id, vec![shell, other]);
+
+        let drawn = text_of(&transcript_window(&mut app, 96, 16));
+        assert!(drawn[0].starts_with("─ ann · shell ─"), "shell divider: {drawn:?}");
+        assert_eq!(drawn[1], "$ echo '$name'");
+        assert!(drawn[3].starts_with("─ coder · inspect ─"), "other tool divider: {drawn:?}");
+        assert_eq!(drawn[4], r#"["one","two words"]"#);
+    }
+
     #[test]
     fn settled_tool_call_summary_renders_as_gate_stamp_on_divider() {
         let (mut app, id) = fixture();

@@ -8,10 +8,10 @@ use tokio_util::sync::CancellationToken;
 use kaijutsu_types::{BlockId, Refusal, Role, ToolKind};
 #[cfg(test)]
 use kaijutsu_types::{PrincipalId, Status};
-use crate::{Kernel, block_store::DraftSubmission};
+use crate::{Kernel, block_store::DraftSubmission, invocation::ConsoleVerbScope};
 use super::command::{self, CommandContextSwitch, CommandRunOptions, ContextSwitch, ShellStateWriteBack};
 use super::command_outcome::{CommandExecution, CommandHookEffect, CommandOutcome};
-use super::context_shell::{ShellCwd, ShellIdentity, ShellPolicy};
+use super::context_shell::{ShellIdentity, ShellPolicy};
 use super::embedded_kaish::EmbeddedKaish;
 
 pub enum ShellSource {
@@ -66,6 +66,23 @@ pub async fn submit_scoped_with_causal(
     deny_console_only_verbs: bool,
     causal: Option<crate::invocation::PeerCausalClaim>,
 ) -> Result<(ShellSubmission, mpsc::UnboundedReceiver<ContextSwitch>), String> {
+    let scope = if deny_console_only_verbs { ConsoleVerbScope::Ui } else { ConsoleVerbScope::Unrestricted };
+    submit_with_scope(kernel, identity, policy, source, user_initiated, scope, causal).await
+}
+
+/// Run a stored draft admitted by `Console.submitShellDraft`. Console-only
+/// verbs still require this original console and live user session at dispatch.
+pub async fn submit_console_draft(
+    kernel: &Arc<Kernel>, identity: ShellIdentity, policy: ShellPolicy, draft: DraftSubmission,
+) -> Result<(ShellSubmission, mpsc::UnboundedReceiver<ContextSwitch>), String> {
+    submit_with_scope(kernel, identity, policy, ShellSource::Draft(draft), true,
+        ConsoleVerbScope::OwnRootDraft(identity.context), None).await
+}
+
+async fn submit_with_scope(
+    kernel: &Arc<Kernel>, identity: ShellIdentity, policy: ShellPolicy, source: ShellSource,
+    user_initiated: bool, scope: ConsoleVerbScope, causal: Option<crate::invocation::PeerCausalClaim>,
+) -> Result<(ShellSubmission, mpsc::UnboundedReceiver<ContextSwitch>), String> {
     kernel.kernel_db().lock().require_local_execution(identity.context).map_err(|e| e.to_string())?;
     let (switches, receiver) = mpsc::unbounded_channel();
     let (reply, submitted) = oneshot::channel();
@@ -75,7 +92,7 @@ pub async fn submit_scoped_with_causal(
     let depth = crate::mcp::broker::current_hook_depth();
     let read_only = matches!(policy, ShellPolicy::ReadOnly);
     kernel.spawn_context_task(identity.context, move |admission, stop| crate::mcp::broker::inherit_hook_depth(depth, async move {
-        match prepare(&owner, &admission, identity, policy, source, user_initiated, deny_console_only_verbs, causal, &stop).await {
+        match prepare(&owner, &admission, identity, policy, source, user_initiated, scope, causal, &stop).await {
             Err(error) => {
                 if let Err(Err(error)) = reply.send(Err(error)) {
                     tracing::error!("interactive admission failed after its caller departed: {error}");
@@ -117,7 +134,7 @@ type PreparedExecution = (
 async fn prepare(
     kernel: &Arc<Kernel>, admission: &super::admission::ContextAdmission,
     identity: ShellIdentity, policy: ShellPolicy, source: ShellSource, user_initiated: bool,
-    deny_console_only_verbs: bool, causal: Option<crate::invocation::PeerCausalClaim>,
+    scope: ConsoleVerbScope, causal: Option<crate::invocation::PeerCausalClaim>,
     stop: &CancellationToken,
 ) -> Result<(ShellSubmission, Option<PreparedExecution>), String> {
     let context = admission.context();
@@ -136,13 +153,7 @@ async fn prepare(
         _ = stop.cancelled() => return Err("kernel runtime shut down before interactive execution".into()),
         result = async {
             let dispatcher = kernel.broker().kj_dispatcher().await.ok_or("kj dispatcher is not registered")?;
-            if deny_console_only_verbs {
-                EmbeddedKaish::for_context_ui_restricted(&dispatcher, "interactive", identity, policy, ShellCwd::Context,
-                    dispatcher.semantic_index(), dispatcher.block_source()).await.map_err(|e| e.to_string())
-            } else {
-                EmbeddedKaish::for_context(&dispatcher, "interactive", identity, policy, ShellCwd::Context,
-                    dispatcher.semantic_index(), dispatcher.block_source()).await.map_err(|e| e.to_string())
-            }
+            EmbeddedKaish::for_interactive(&dispatcher, identity, policy, scope).await.map_err(|e| e.to_string())
         } => result?,
     };
     let documents = kernel.blocks();
@@ -158,6 +169,10 @@ async fn prepare(
         operation_id: receipt.operation_id.to_string(), refusal: None };
     let mut call_ctx = crate::mcp::CallContext::new(identity.requester, context, identity.session, kernel.id())
         .with_actor(identity.performer, identity.reviewer);
+    let console_draft = matches!(scope, ConsoleVerbScope::OwnRootDraft(_));
+    if console_draft {
+        call_ctx.inv = call_ctx.inv.with_console_verb_scope(scope);
+    }
     call_ctx.publishes_pair = true;
     if let Some(claim) = causal {
         call_ctx
@@ -178,6 +193,37 @@ async fn prepare(
             crate::mcp::ShellHookVerdict::Proceed(check) => Some(check.clone()),
             _ => None,
         };
+        if console_draft && matches!(&verdict, crate::mcp::ShellHookVerdict::Proceed(_) | crate::mcp::ShellHookVerdict::ShortCircuit(_)) {
+            let ShellSource::Draft(draft) = &source else { unreachable!("console drafts have a stored revision") };
+            if !call_ctx.inv.has_live_console_draft_standing(kernel) {
+                let refusal = Refusal {
+                    kind: kaijutsu_types::RefusalKind::Denied,
+                    reason: "The original root console or its user key is no longer live; nothing ran.".into(),
+                    subject: "submitShellDraft".into(),
+                    ask: None,
+                    remedy: None,
+                };
+                let mut outcome = CommandOutcome::new(CommandExecution::NotRun, 0);
+                outcome.hook = Some(CommandHookEffect::Refused {
+                    reason: refusal.reason.clone(), waiting: false, ask_id: None,
+                    refusal: Some(refusal.clone()), interrupted: false,
+                });
+                settlement_started = true;
+                command::settle_operation(kernel, &receipt, &outcome, None)?;
+                submission.refusal = Some(refusal);
+                return Ok(None);
+            }
+            // Two clients can snapshot the same revision while PreCall runs.
+            // Only the caller that consumes it may execute it.
+            if !documents.consume_draft(draft).map_err(|e| format!("clear draft: {e}"))? {
+                let refusal = changed_console_draft();
+                let outcome = CommandOutcome::new(CommandExecution::Rejected(refusal.reason.clone()), 0);
+                settlement_started = true;
+                command::settle_operation(kernel, &receipt, &outcome, None)?;
+                submission.refusal = Some(refusal);
+                return Ok(None);
+            }
+        }
         if execute.is_none() {
             let mut outcome = CommandOutcome::new(CommandExecution::NotRun, 0);
             outcome.apply_hook(verdict);
@@ -189,7 +235,7 @@ async fn prepare(
                 return Err(reason.clone());
             }
         }
-        if submission.refusal.is_none()
+        if !console_draft && submission.refusal.is_none()
             && let ShellSource::Draft(draft) = &source
         {
             documents.consume_draft(draft).map_err(|e| format!("clear draft: {e}"))?;
@@ -221,6 +267,16 @@ async fn prepare(
         }
     };
     Ok((submission, execute.map(|check| (kaish, call_ctx, receipt, code, check))))
+}
+
+fn changed_console_draft() -> Refusal {
+    Refusal {
+        kind: kaijutsu_types::RefusalKind::Denied,
+        reason: "The console draft changed before execution; nothing ran.".into(),
+        subject: "submitShellDraft".into(),
+        ask: None,
+        remedy: Some("Review the current draft before submitting again.".into()),
+    }
 }
 
 #[cfg(test)]
@@ -355,7 +411,7 @@ mod tests {
                 ).unwrap();
             }
             let admission = kernel.admit_context(identity.context).unwrap();
-            let result = prepare(kernel, &admission, identity, ShellPolicy::Agent, ShellSource::Code("echo never-run".into()), true, false, None, &CancellationToken::new()).await;
+            let result = prepare(kernel, &admission, identity, ShellPolicy::Agent, ShellSource::Code("echo never-run".into()), true, ConsoleVerbScope::Unrestricted, None, &CancellationToken::new()).await;
             let db = kernel.kernel_db().clone();
             let workspace = db.lock().get_or_create_default_workspace(PrincipalId::system()).unwrap();
             let restored = crate::block_store::BlockStore::with_db(db, workspace, PrincipalId::system());
@@ -408,7 +464,7 @@ mod tests {
             });
             let admission = kernel.admit_context(context).unwrap();
             let (_, execution) = prepare(kernel, &admission, identity, policy,
-                ShellSource::Code("echo probe > /probe".into()), true, false, None, &CancellationToken::new()).await.unwrap();
+                ShellSource::Code("echo probe > /probe".into()), true, ConsoleVerbScope::Unrestricted, None, &CancellationToken::new()).await.unwrap();
             assert!(execution.is_none(), "{tool}: the ask holds the command");
             let row = approval_ledger::ask::list_pending(kernel.kernel_db().lock().conn_for_ledger()).unwrap()
                 .into_iter().find(|row| row.context_id == context.as_bytes()).expect("PreCall must leave its ask");

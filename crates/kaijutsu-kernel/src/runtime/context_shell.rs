@@ -10,6 +10,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use kaijutsu_types::{ContextId, PrincipalId, SessionId};
 
+use crate::invocation::ConsoleVerbScope;
 use crate::kj::KjDispatcher;
 use crate::rc::RcAuthority;
 use super::context_engine::SessionContextMap;
@@ -148,7 +149,7 @@ impl EmbeddedKaish {
         semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
     ) -> Result<Self> {
-        Self::for_context_inner(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None, None, false).await
+        Self::for_context_inner(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None, None, ConsoleVerbScope::Unrestricted).await
     }
 
     /// Like [`Self::for_context`], but marks the `kj` builtin to refuse
@@ -162,7 +163,17 @@ impl EmbeddedKaish {
         semantic_index: Option<Arc<kaijutsu_index::SemanticIndex>>,
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
     ) -> Result<Self> {
-        Self::for_context_inner(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None, None, true).await
+        Self::for_context_inner(dispatcher, name, identity, policy, cwd, semantic_index, block_source, None, None, ConsoleVerbScope::Ui).await
+    }
+
+    pub(crate) async fn for_interactive(
+        dispatcher: &KjDispatcher,
+        identity: ShellIdentity,
+        policy: ShellPolicy,
+        scope: ConsoleVerbScope,
+    ) -> Result<Self> {
+        Self::for_context_inner(dispatcher, "interactive", identity, policy, ShellCwd::Context,
+            dispatcher.semantic_index(), dispatcher.block_source(), None, None, scope).await
     }
 
     /// [`Self::for_context`] carrying the model shell's bound request origin.
@@ -181,7 +192,7 @@ impl EmbeddedKaish {
         origin: Option<crate::invocation::ShellOrigin>,
         shell_deadline: Option<crate::invocation::ShellDeadlineCell>,
     ) -> Result<Self> {
-        Self::for_context_inner(dispatcher, name, identity, policy, cwd, semantic_index, block_source, origin, shell_deadline, false).await
+        Self::for_context_inner(dispatcher, name, identity, policy, cwd, semantic_index, block_source, origin, shell_deadline, ConsoleVerbScope::Unrestricted).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -195,7 +206,7 @@ impl EmbeddedKaish {
         block_source: Arc<dyn kaijutsu_index::BlockSource>,
         origin: Option<crate::invocation::ShellOrigin>,
         shell_deadline: Option<crate::invocation::ShellDeadlineCell>,
-        deny_console_only_verbs: bool,
+        console_verb_scope: ConsoleVerbScope,
     ) -> Result<Self> {
         let ShellIdentity {
             requester: principal, context: context_id, session: session_id, ..
@@ -281,7 +292,7 @@ impl EmbeddedKaish {
                 let kj = kj
                     .with_origin(origin)
                     .with_shell_deadline(shell_deadline)
-                    .with_deny_console_only_verbs(deny_console_only_verbs);
+                    .with_console_verb_scope(console_verb_scope);
                 tools.register(kj);
                 // The read-only interpreter replaces curl with an explicit
                 // refusal after tool registration.

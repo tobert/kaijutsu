@@ -12,6 +12,8 @@ pub enum Intent {
     /// `Ctrl+A <digit>` — switch to that position on the rank, ring 0 then
     /// ring 1, the digits the status line shows.
     SwitchSeat(usize),
+    /// `Ctrl+A c` — switch to this person's root console.
+    SwitchConsole,
     /// `Ctrl+A Ctrl+A` — toggle to the previous context.
     LastContext,
     /// `Ctrl+A n` / `Ctrl+A p` — the next or previous seat on the rank,
@@ -140,6 +142,7 @@ impl Keys {
                 KeyCode::Char(c) if c.is_ascii_digit() => {
                     Intent::SwitchSeat(c as usize - '0' as usize)
                 }
+                KeyCode::Char('c') if key.modifiers.is_empty() => Intent::SwitchConsole,
                 KeyCode::Char('"') | KeyCode::Char('w') => Intent::TogglePicker,
                 KeyCode::Char('b') => Intent::ToggleBoards,
                 KeyCode::Char('m') => Intent::ToggleStage,
@@ -215,6 +218,28 @@ mod tests {
         assert!(keys.armed());
         assert_eq!(keys.interpret(press(KeyCode::Char('3'))), Intent::SwitchSeat(3));
         assert!(!keys.armed(), "the prefix disarms after one chord");
+    }
+
+    #[test]
+    fn ctrl_a_bare_c_switches_to_the_root_console() {
+        let mut keys = Keys::new();
+        let c = press(KeyCode::Char('c'));
+        assert_eq!(keys.interpret(ctrl('a')), Intent::LegendChanged);
+        assert!(keys.claims(&c));
+        assert_eq!(keys.interpret(c), Intent::SwitchConsole);
+        assert!(!keys.armed());
+    }
+
+    #[test]
+    fn console_chord_leaves_vi_c_and_ctrl_c_distinct() {
+        let mut keys = Keys::new();
+        let c = press(KeyCode::Char('c'));
+        assert!(!keys.claims(&c));
+        assert_eq!(keys.interpret(c), Intent::InputKey(c));
+        assert_eq!(keys.interpret(ctrl('c')), Intent::Interrupt);
+        assert_eq!(keys.interpret(ctrl('a')), Intent::LegendChanged);
+        assert_eq!(keys.interpret(ctrl('c')), Intent::Unbound(KeyCode::Char('c')));
+        assert!(!keys.armed());
     }
 
     #[test]

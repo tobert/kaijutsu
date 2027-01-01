@@ -248,8 +248,10 @@ pub struct App {
     pub identity: String,
     /// The last `list_contexts` answer.
     pub contexts: Vec<ContextInfo>,
-    /// Counts the listings [`Self::set_contexts`] has stored, so a refresh
-    /// round read before a newer one can be told apart from it.
+    /// The authenticated person's live root console from the current listing.
+    pub own_root_console_id: Option<ContextId>,
+    /// Changes when a listing is replaced or invalidated, so an older
+    /// refresh round cannot restore it.
     listing_epoch: u64,
     /// The rank, recomputed from `contexts` — the same seats the app and an
     /// ACP session list, in the same order.
@@ -396,6 +398,7 @@ impl App {
         Self {
             identity: identity.into(),
             contexts: Vec::new(),
+            own_root_console_id: None,
             listing_epoch: 0,
             seats: Vec::new(),
             current: None,
@@ -448,10 +451,21 @@ impl App {
     pub fn set_contexts(&mut self, contexts: Vec<ContextInfo>) {
         self.seats = ranked_seats(&contexts);
         self.contexts = contexts;
+        self.invalidate_own_root_console();
+    }
+
+    pub(crate) fn set_context_listing(&mut self, contexts: Vec<ContextInfo>, own_root_console_id: Option<ContextId>) {
+        self.set_contexts(contexts);
+        self.own_root_console_id = own_root_console_id;
+    }
+
+    /// Discard the routing hint without losing the last displayed rank.
+    pub(crate) fn invalidate_own_root_console(&mut self) {
+        self.own_root_console_id = None;
         self.listing_epoch += 1;
     }
 
-    /// Which listing the app holds: it changes at every [`Self::set_contexts`].
+    /// Which listing generation the app accepts.
     pub fn listing_epoch(&self) -> u64 {
         self.listing_epoch
     }
@@ -509,6 +523,7 @@ impl App {
         let headlines = self.open_ask_headlines();
         let inputs = crate::picker::PickerInputs {
             contexts: &self.contexts,
+            own_root_console_id: self.own_root_console_id,
             tracks: &self.tracks,
             activity: &activity,
             asks: &asks,

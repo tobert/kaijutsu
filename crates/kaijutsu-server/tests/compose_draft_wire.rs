@@ -811,9 +811,11 @@ fn a_persons_context_chat_submit_runs_the_draft_as_shell() {
     });
 }
 
+#[derive(Default)]
 struct PauseShellSubmit {
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
+    session: std::sync::Mutex<Option<kaijutsu_types::SessionId>>,
 }
 
 #[async_trait::async_trait]
@@ -821,9 +823,10 @@ impl kaijutsu_kernel::mcp::Hook for PauseShellSubmit {
     async fn invoke(
         &self,
         _params: &kaijutsu_kernel::mcp::KernelCallParams,
-        _ctx: &kaijutsu_kernel::mcp::CallContext,
+        ctx: &kaijutsu_kernel::mcp::CallContext,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> kaijutsu_kernel::mcp::McpResult<()> {
+        *self.session.lock().unwrap() = Some(ctx.inv.session_id);
         self.entered.notify_one();
         tokio::select! {
             _ = self.resume.notified() => Ok(()),
@@ -840,9 +843,7 @@ async fn edit_during_shell_submit(replace: bool, restore_text: bool) {
     let client = connect_client(addr).await;
     let kernel = bind(&client).await;
     let context_id = open_context(&kernel, "draft-shell-race").await;
-    let pause = Arc::new(PauseShellSubmit {
-        entered: tokio::sync::Notify::new(), resume: tokio::sync::Notify::new(),
-    });
+    let pause = Arc::new(PauseShellSubmit::default());
     live_kernel.kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
         id: HookId("pause-shell-submit".into()),
         match_instance: None, match_tool: Some(GlobPattern("shell".into())),
@@ -940,6 +941,328 @@ fn a_chat_submit_in_the_root_console_runs_the_draft_as_shell() {
         let command = all.iter().find(|b| b.id == result.block_id).expect("the command block exists");
         assert_eq!(command.kind, BlockKind::ToolCall, "the root console's submit authors the shell command");
         assert!(!all.iter().any(|b| b.role == Role::Model), "the root console's submit starts no model turn");
+    });
+}
+
+async fn settled_draft_result(kernel: &KernelHandle, command: BlockId) -> (BlockSnapshot, Vec<BlockSnapshot>) {
+    let is_result = |b: &BlockSnapshot| {
+        b.kind == BlockKind::ToolResult && b.tool_call_id == Some(command) && b.status.is_terminal()
+    };
+    let all = blocks_once(kernel, command.context_id, |all| all.iter().any(&is_result)).await;
+    let result = all.iter().find(|b| is_result(b)).expect("the command settled").clone();
+    (result, all)
+}
+
+#[test]
+fn the_root_console_compose_outbox_runs_console_commands() {
+    use kaijutsu_client::{CallError, ContextChange, SshConfig, draft_outbox, spawn_actor};
+    use draft_outbox::DraftEdit;
+    use kaijutsu_kernel::{VfsOps, config_seed::DEFAULT_MCP_CONFIG};
+
+    run_local(|| async {
+        // The fixture seeds only the embedded default. Check before startup:
+        // even an absent restart target would reconcile every configured server.
+        let default: toml::Table = toml::from_str(DEFAULT_MCP_CONFIG).unwrap();
+        assert!(default.is_empty(), "the embedded MCP default must be empty for this fixture");
+        let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
+        let config = live_kernel.kernel.vfs().read_all(std::path::Path::new("/config/kernel/mcp.toml")).await.unwrap();
+        assert_eq!(config, DEFAULT_MCP_CONFIG.as_bytes(), "the fixture must have no MCP override");
+        assert!(!live_kernel.kernel.broker().list_instances().await.iter().any(|id| id.as_str().starts_with("external.")));
+        let actor = spawn_actor(SshConfig {
+            host: addr.ip().to_string(), port: addr.port(), username: "draft-test".into(),
+            key_source: common::root_key_source(addr), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        }, None, "console-draft".into(), false);
+        let me = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match actor.whoami().await {
+                    Ok(identity) => break identity.principal_id,
+                    Err(CallError::NotReady(_)) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    Err(error) => panic!("client connection failed: {error}"),
+                }
+            }
+        }).await.expect("client connects");
+        let root = live_kernel.kernel_db.lock().root_console(me).unwrap().expect("the key owns a root console");
+        assert!(actor.list_contexts().await.unwrap().iter().any(|c|
+            c.id == root && c.is_root_console && c.performed_by_person && !c.archived));
+        actor.join_context(root).await.unwrap();
+
+        let reader = connect_client(addr).await;
+        let ui = bind(&reader).await;
+        ui.join_context(root, "console-draft-reader").await.unwrap();
+        let source = "kj hook list";
+
+        // The same read-only verb is already allowed on the structured Console path.
+        let control = actor.execute_kj(root, vec!["hook".into(), "list".into()]).await.unwrap();
+        assert_eq!(control.exit_code, 0, "structured console control: {}", control.stderr);
+        assert!(!control.stdout.trim().is_empty());
+
+        let restart = "kj mcp restart 'fixture-absent'";
+        let absent = "no server named 'fixture-absent' in mcp.toml";
+        let structured = actor.execute_kj(root, vec!["mcp".into(), "restart".into(), "fixture-absent".into()]).await.unwrap();
+        assert_eq!(structured.exit_code, 1);
+        assert!(structured.stderr.contains(absent), "structured {restart}: {}", structured.stderr);
+
+        // A root user key does not make the legacy UI draft RPC a Console call.
+        for code in [source, restart] {
+            ui.edit_input(root, 0, code, 0).await.unwrap();
+            let ui_command = ui.submit_input(root, false).await.unwrap().block_id;
+            let (ui_result, _) = settled_draft_result(&ui, ui_command).await;
+            assert_eq!(ui_result.status, Status::Error, "UI {code}: {ui_result:?}");
+            assert!(ui_result.stderr.as_deref().is_some_and(|s| s.contains("kaijutsu-console")),
+                "UI {code} must refuse at the subsystem boundary: {ui_result:?}");
+            assert!(draft(&ui, root).await.is_none());
+        }
+
+        let (observer, mut feed) = context_feed_channel(256);
+        ui.subscribe_context(root, observer).await.unwrap();
+        let (outbox, mut landed) = draft_outbox::spawn_local(actor);
+        // Queue submit before waiting for the edit acknowledgement, as compose can.
+        for (source, exit, stdout, stderr) in [
+            ("echo 'two words' | cat", 0, "two words", ""),
+            (source, 0, control.stdout.trim_end(), ""),
+            ("phase=pre_call; kj hook list --phase \"$phase\"", 0, control.stdout.trim_end(), ""),
+            (restart, 1, "", absent),
+        ] {
+            outbox.edit(root, 1, DraftEdit { offset: 0, insert: source.into(), delete: 0 }).unwrap();
+            let command = outbox.submit_shell_draft(root, source.into()).await
+                .unwrap_or_else(|error| panic!("submit {source}: {error}"));
+            landed.recv().await.expect("the edit landed").result.unwrap();
+            let (result, all) = settled_draft_result(&ui, command).await;
+            let call = all.iter().find(|b| b.id == command).expect("the command is visible on UI");
+            assert_eq!(call.kind, BlockKind::ToolCall);
+            assert_eq!(call.role, Role::User);
+            assert_eq!(call.id.principal_id, me);
+            assert!(call.excluded && result.excluded, "interactive shell stays out of hydration");
+            assert!(!all.iter().any(|b| b.role == Role::Model), "console submit starts no turn");
+            assert!(!all.iter().any(|b| b.status == Status::Draft), "the accepted draft is consumed");
+            let operation = live_kernel.kernel.shell_operations().list_for_context(root).unwrap()
+                .into_iter().find(|row| row.receipt.command_block_id == command).expect("durable shell operation");
+            assert_eq!(operation.source, source);
+            assert_eq!(operation.receipt.output_block_id, result.id);
+            assert_eq!(result.exit_code, Some(exit), "{source}: settled stdout={:?}, stderr={:?}",
+                result.content, result.stderr);
+            let status = if exit == 0 { Status::Done } else { Status::Error };
+            assert_eq!(result.status, status, "{source}");
+            assert_eq!(result.content.trim_end(), stdout, "{source}");
+            let actual_stderr = result.stderr.as_deref().unwrap_or_default();
+            assert!(if stderr.is_empty() { actual_stderr.is_empty() } else { actual_stderr.contains(stderr) },
+                "{source}: stderr={actual_stderr:?}");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let FeedEvent::Changed(delivery) = feed.recv().await.expect("UI feed stays open") else {
+                        panic!("unexpected UI feed event");
+                    };
+                    if delivery.changes().any(|change| matches!(change,
+                        ContextChange::StatusChanged { block_id, status: actual } if *block_id == result.id && *actual == status))
+                    {
+                        break;
+                    }
+                }
+            }).await.expect("the UI feed sees the settled Console result");
+        }
+
+        let other = create_context(&ui, "console-switch-target").await.unwrap();
+        let switched = format!("name=fixture-absent; kj context switch '{other}' && echo switched && kj mcp restart \"$name\"");
+        outbox.edit(root, 1, DraftEdit { offset: 0, insert: switched.clone(), delete: 0 }).unwrap();
+        let command = outbox.submit_shell_draft(root, switched.clone()).await
+            .unwrap_or_else(|error| panic!("submit {switched}: {error}"));
+        let (result, _) = settled_draft_result(&ui, command).await;
+        assert!(result.content.contains("switched"), "{switched}: the switch did not complete: {result:?}");
+        assert_eq!(result.exit_code, Some(1), "{switched}: {result:?}");
+        assert!(result.stderr.as_deref().is_some_and(|s| s.contains("original live root console") && !s.contains(absent)),
+            "{switched}: the literal `kj` verb with an expanded operand is out of scope: {result:?}");
+
+        let dynamic_head = "verb=hook; kj $verb list";
+        ui.edit_input(root, 0, dynamic_head, 0).await.unwrap();
+        let error = ui.submit_shell_draft(root, dynamic_head).await.unwrap_err();
+        let kaijutsu_client::RpcError::Refused(refusal) = error else { panic!("{dynamic_head}: expected refusal, got {error:?}") };
+        assert_eq!(refusal.kind, kaijutsu_types::RefusalKind::GateUnavailable, "{dynamic_head}: {refusal:?}");
+        assert!(refusal.ask.is_none() && refusal.reason.contains("No ask was opened"), "{dynamic_head}: {refusal:?}");
+        assert_eq!(draft(&ui, root).await.unwrap().content, dynamic_head);
+    });
+}
+
+#[test]
+fn console_draft_rejects_a_siblings_edit_before_creating_a_receipt() {
+    run_local(|| async {
+        let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
+        let client = connect_client(addr).await;
+        let sibling = connect_client(addr).await;
+        let console = bind(&client).await;
+        let editor = bind(&sibling).await;
+        let me = client.whoami().await.unwrap().principal_id;
+        let root = live_kernel.kernel_db.lock().root_console(me).unwrap().unwrap();
+        console.join_context(root, "console-submit").await.unwrap();
+        editor.join_context(root, "sibling-editor").await.unwrap();
+        let source = "echo original";
+        console.edit_input(root, 0, source, 0).await.unwrap();
+        editor.edit_input(root, source.len() as u64, " ", 0).await.unwrap();
+        let before = draft(&editor, root).await.unwrap();
+        let receipts = live_kernel.kernel.shell_operations().list_for_context(root).unwrap().len();
+        let error = console.submit_shell_draft(root, source).await.unwrap_err();
+        let kaijutsu_client::RpcError::Refused(refusal) = error else { panic!("expected refusal, got {error:?}") };
+        assert_eq!(refusal.kind, kaijutsu_types::RefusalKind::Denied);
+        assert!(refusal.reason.contains("does not match"), "{refusal:?}");
+        assert!(!refusal.to_string().contains(source), "the refusal must not reflect draft text");
+        assert_eq!(draft(&editor, root).await.unwrap(), before);
+        assert_eq!(live_kernel.kernel.shell_operations().list_for_context(root).unwrap().len(), receipts);
+        let id = console.submit_shell_draft(root, &before.content).await.unwrap().block_id;
+        let (result, _) = settled_draft_result(&editor, id).await;
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+        assert_eq!(result.content.trim_end(), "original");
+    });
+}
+
+async fn pause_console_shell(live_kernel: &kaijutsu_server::SharedKernel, root: ContextId) -> std::sync::Arc<PauseShellSubmit> {
+    use kaijutsu_kernel::mcp::{GlobPattern, HookAction, HookBody, HookEntry, HookId};
+    let pause = std::sync::Arc::new(PauseShellSubmit::default());
+    live_kernel.kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
+        id: HookId("pause-console-submit".into()),
+        match_instance: None, match_tool: Some(GlobPattern("shell".into())),
+        match_context: Some(root), match_principal: None,
+        action: HookAction::Invoke(HookBody::Builtin { name: "pause".into(), hook: pause.clone() }),
+        priority: 0, kaish_script_id: None,
+    });
+    pause
+}
+
+#[test]
+fn console_draft_does_not_run_if_its_revision_changes_in_pre_call() {
+    run_local(|| async {
+        let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
+        let client = connect_client(addr).await;
+        let sibling = connect_client(addr).await;
+        let console = bind(&client).await;
+        let editor = bind(&sibling).await;
+        let me = client.whoami().await.unwrap().principal_id;
+        let root = live_kernel.kernel_db.lock().root_console(me).unwrap().unwrap();
+        console.join_context(root, "console-submit").await.unwrap();
+        editor.join_context(root, "sibling-editor").await.unwrap();
+        let pause = pause_console_shell(&live_kernel, root).await;
+        let source = "echo must-not-run";
+        editor.edit_input(root, 0, source, 0).await.unwrap();
+        let submit = tokio::task::spawn_local(async move { console.submit_shell_draft(root, source).await });
+        tokio::time::timeout(Duration::from_secs(10), pause.entered.notified()).await.unwrap();
+        editor.edit_input(root, source.len() as u64, " later", 0).await.unwrap();
+        let revised = draft(&editor, root).await.unwrap();
+        pause.resume.notify_one();
+        let error = tokio::time::timeout(Duration::from_secs(10), submit).await.unwrap().unwrap().unwrap_err();
+        let kaijutsu_client::RpcError::Refused(refusal) = error else { panic!("expected refusal, got {error:?}") };
+        assert_eq!(refusal.kind, kaijutsu_types::RefusalKind::Denied);
+        assert!(refusal.reason.contains("changed before execution"), "{refusal:?}");
+        assert_eq!(draft(&editor, root).await.unwrap(), revised);
+        let operation = live_kernel.kernel.shell_operations().list_for_context(root).unwrap()
+            .into_iter().find(|row| row.source == source).expect("the admitted receipt exists");
+        let (result, _) = settled_draft_result(&editor, operation.receipt.command_block_id).await;
+        assert_eq!(result.status, Status::Error);
+        assert_eq!(result.exit_code, None, "no process exited: {result:?}");
+        assert!(result.content.is_empty(), "source did not run: {result:?}");
+    });
+}
+
+#[test]
+fn a_console_draft_cannot_run_if_its_ssh_session_disconnects_during_pre_call() {
+    use kaijutsu_client::{SshConfig, console_capnp::console_world, ssh::SshClient};
+    use kaijutsu_kernel::runtime::command_outcome::CommandExecution;
+
+    run_local(|| async {
+        let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
+        let reader = connect_client(addr).await;
+        let ui = bind(&reader).await;
+        let me = reader.whoami().await.unwrap().principal_id;
+        let root = live_kernel.kernel_db.lock().root_console(me).unwrap().unwrap();
+        ui.join_context(root, "console-reader").await.unwrap();
+        let mut ssh = SshClient::new(SshConfig {
+            host: addr.ip().to_string(), port: addr.port(), username: "draft-test".into(),
+            key_source: common::root_key_source(addr), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
+        });
+        let channel = ssh.connect_subsystem(kaijutsu_types::SSH_CONSOLE_SUBSYSTEM).await.unwrap();
+        let compat = tokio_util::compat::TokioAsyncReadCompatExt::compat(channel.into_stream());
+        let (read, write) = futures::AsyncReadExt::split(compat);
+        let network = Box::new(capnp_rpc::twoparty::VatNetwork::new(
+            futures::io::BufReader::new(read), futures::io::BufWriter::new(write),
+            capnp_rpc::rpc_twoparty_capnp::Side::Client, kaijutsu_wire::console_reader_options(),
+        ));
+        let mut rpc = capnp_rpc::RpcSystem::new(network, None);
+        let world: console_world::Client = rpc.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
+        let _rpc_task = tokio::task::spawn_local(rpc);
+        let mut bind = world.bind_console_request();
+        bind.get().set_protocol_major(kaijutsu_types::PROTOCOL_MAJOR);
+        let console = bind.send().promise.await.unwrap().get().unwrap().get_console().unwrap();
+
+        let pause = pause_console_shell(&live_kernel, root).await;
+        let source = "echo must-not-run-after-disconnect";
+        ui.edit_input(root, 0, source, 0).await.unwrap();
+        let before = draft(&ui, root).await.unwrap();
+        let mut submit = console.submit_shell_draft_request();
+        submit.get().set_context_id(root.as_bytes());
+        submit.get().set_expected_text(source);
+        let _reply = submit.send().promise;
+        tokio::time::timeout(Duration::from_secs(10), pause.entered.notified()).await.unwrap();
+        let session = pause.session.lock().unwrap().expect("the hook saw an admitted Console session");
+        assert!(live_kernel.kernel.session_holds_user_key(session));
+        ssh.disconnect().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while live_kernel.kernel.session_holds_user_key(session) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("server released the Console session");
+        pause.resume.notify_one();
+
+        let operation = live_kernel.kernel.shell_operations().list_for_context(root).unwrap()
+            .into_iter().find(|row| row.source == source).expect("the admitted receipt survives disconnect");
+        let (result, _) = settled_draft_result(&ui, operation.receipt.command_block_id).await;
+        assert_eq!(result.exit_code, None, "{source}: no command ran after the session ended: {result:?}");
+        assert_eq!(result.status, Status::Error, "{source}: {result:?}");
+        assert!(result.content.is_empty(), "{source}: {result:?}");
+        assert_eq!(draft(&ui, root).await.unwrap(), before, "{source}: the draft must remain unclaimed");
+        let outcome = live_kernel.kernel.shell_operations().outcome(&operation.receipt.operation_id, root).unwrap().unwrap();
+        assert!(matches!(outcome.execution, CommandExecution::NotRun), "{source}: {outcome:?}");
+    });
+}
+
+#[test]
+fn console_draft_does_not_suspend_for_unscoped_pre_call_replay() {
+    use kaijutsu_kernel::mcp::{AskSpec, GlobPattern, HookAction, HookEntry, HookId};
+
+    run_local(|| async {
+        let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
+        let client = connect_client(addr).await;
+        let kernel = bind(&client).await;
+        let me = client.whoami().await.unwrap().principal_id;
+        let root = live_kernel.kernel_db.lock().root_console(me).unwrap().unwrap();
+        kernel.join_context(root, "console-gated-draft").await.unwrap();
+        live_kernel.kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
+            id: HookId("review-console-source".into()),
+            match_instance: None, match_tool: Some(GlobPattern("shell".into())),
+            match_context: Some(root), match_principal: None,
+            action: HookAction::Ask(AskSpec { description: Some("Review the shell source".into()) }),
+            priority: 0, kaish_script_id: None,
+        });
+        let source = "echo must-not-run";
+        kernel.edit_input(root, 0, source, 0).await.unwrap();
+        let before = draft(&kernel, root).await.unwrap();
+        let error = kernel.submit_shell_draft(root, source).await.unwrap_err();
+        let kaijutsu_client::RpcError::Refused(refusal) = error else { panic!("expected refusal, got {error:?}") };
+        assert_eq!(refusal.kind, kaijutsu_types::RefusalKind::GateUnavailable);
+        assert!(refusal.ask.is_none() && refusal.reason.contains("No ask was opened"), "{refusal:?}");
+        assert_eq!(draft(&kernel, root).await.unwrap(), before);
+        assert!(live_kernel.kernel_db.lock().list_pending_asks().unwrap().is_empty());
+        let operation = live_kernel.kernel.shell_operations().list_for_context(root).unwrap()
+            .into_iter().find(|row| row.source == source).expect("the admitted receipt exists");
+        let (result, _) = settled_draft_result(&kernel, operation.receipt.command_block_id).await;
+        assert_eq!(result.status, Status::Error);
+        assert_eq!(result.exit_code, None, "no command exited: {result:?}");
+        assert!(result.content.is_empty(), "source did not run: {result:?}");
+
+        // The same pre-call hook on a legacy shell draft still opens a normal ask.
+        let error = kernel.submit_input(root, false).await.unwrap_err();
+        let kaijutsu_client::RpcError::Refused(refusal) = error else { panic!("expected refusal, got {error:?}") };
+        assert!(refusal.is_pending(), "{refusal:?}");
+        let ask = live_kernel.kernel_db.lock().get_approval(refusal.ask_id().unwrap()).unwrap().unwrap();
+        assert_eq!(ask.exec_source.as_deref(), Some(source));
+        assert_eq!(ask.actor_id.as_deref(), Some(me.as_bytes().as_slice()));
+        assert!(ask.command_block_id.is_some() && ask.output_block_id.is_some());
     });
 }
 
