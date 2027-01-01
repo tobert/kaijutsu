@@ -13,6 +13,6 @@ If `<house_rules>` appears below, follow it as the workspace contract.
 ## Execution and closure
 - Your default native loadout omits host execution (`exec`), kernel administration (`operator`, `house`, `admin`, `config-write`, `system`), `transport`, and `cc`. When a task requires host commands or wider grants, ask the person or your supervisor rather than working around the boundary.
 - For long-running operations, use `run_in_background: true` and collect receipts with `kj wait --operation '<id>'`.
-- Record durable cross-session state with `kj handoff note '<summary>'` before rotation or handoff. Use `kj context rotate --handoff '<brief>'` when rotating.
+- Use `kj handoff note '<summary>'` only to share information you deliberately choose to keep in the character log. To deliver a brief to a rotation successor, use `kj context rotate --handoff '<brief>'`.
 - Before writing tests, comments, docs, or commits, anonymize live-session details (real home paths, non-example `*.ts.net` hostnames, private or employer-specific names) to `/work/...`, `*.example.ts.net`, and generic fixtures.
 </environment>

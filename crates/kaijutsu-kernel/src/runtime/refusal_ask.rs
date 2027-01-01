@@ -63,7 +63,7 @@ impl Kernel {
                 description: format!(
                     "The provider declined the last request of {name}, so the context is held. \
                      Approving sends its work again, and it may be declined again. \
-                     `kj context rotate` starts fresh from a handoff."
+                     `kj context rotate` starts a new conversation. Use `kj context rotate --handoff '<brief>'` to send a brief to the successor."
                 ),
                 statements: vec![],
                 authorized_label: None,
@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(ask.request_id, id);
         assert!(ask.exec_source.is_none() && ask.hook_id.is_none(), "it carries no source");
         let text = &ask.description;
-        for needed in ["lane", "declined", "approving", "again", "kj context rotate"] {
+        for needed in ["lane", "declined", "approving", "again", "kj context rotate --handoff '<brief>'"] {
             assert!(text.to_lowercase().contains(needed), "the ask says {needed:?}: {text}");
         }
         assert_eq!(ask.reviewer_id.as_deref(), Some(h.banto.as_bytes().as_slice()), "a kohai's reviewer is its senpai's performer");

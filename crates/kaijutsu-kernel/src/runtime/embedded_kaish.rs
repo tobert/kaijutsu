@@ -1540,20 +1540,9 @@ mod tests {
         );
     }
 
-    /// Pin the substitution-guard semantics on which the create/submit rc
-    /// scripts place their `|| true` guards — and which S16's comment got
-    /// wrong for a while ("a trailing `||` … kaish never fires it"). That
-    /// was true of the older linked kaish and was fixed in the build pinned
-    /// now (0.18.1, 7630292a); kaibo's DeepSeek review flagged the stale
-    /// comment on 2026-10-01, and this test is what keeps the corrected
-    /// text honest through the next dependency bump.
-    ///
-    /// All four rows were verified live in a kernel shell before being
-    /// written here. **If an assertion flips, kaish changed `set -e` or
-    /// substitution-status semantics** — re-verify the rc guard placements
-    /// (`lib/create/S16-handoff.kai`, `S17-predecessor.kai`,
-    /// `lib/submit/S10-edge.kai`) against the new behavior instead of
-    /// relaxing the test.
+    /// Pin `set -e` and substitution status for the `|| true` guards used
+    /// by rc scripts. If an assertion changes after a kaish upgrade, verify
+    /// the guard placement in those scripts before changing the test.
     #[tokio::test]
     async fn set_e_substitution_guards_behave_as_rc_scripts_place_them() {
         let blocks = shared_block_store(kaijutsu_types::PrincipalId::system());
@@ -1581,10 +1570,7 @@ mod tests {
             "the script must stop at the failing substitution, got: {out}"
         );
 
-        // 2. A TRAILING `|| true` on the assignment fires on the pinned
-        //    kaish — this is the half S16's comment said "never" happens.
-        //    (Mutation-checked 2026-10-01: asserting the pre-fix behavior
-        //    fails with code 0, so this row really pins the fix.)
+        // 2. A trailing guard handles a failed assignment.
         let (code, out) = run(r#"set -e; x="$(false)" || true; echo REACHED"#).await;
         assert_eq!(code, 0, "a trailing `|| true` must carry the assignment, got code {code}: {out}");
         assert!(out.contains("REACHED"), "the script must continue past the guarded assignment, got: {out}");

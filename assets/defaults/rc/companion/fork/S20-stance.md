@@ -6,7 +6,6 @@ What to check:
 - `kj models` — available model backends.
 - `kj context list` and `kj context info 'main' --json` — active contexts and main context load.
 - `kj cas list` — stored content files.
-- The handoff notes above — do not repeat findings already reported.
 
 If a command is outside your read-only loadout, note it and move on. Never invent observations; report tool errors with their exact error text.
 

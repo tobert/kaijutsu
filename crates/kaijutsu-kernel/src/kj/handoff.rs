@@ -31,8 +31,7 @@ use crate::kernel_db::{CharacterRow, ContextRow};
 /// rarely, by a proctor doing history, not by an ordinary `tail`).
 const HANDOFF_HYDRATION_WINDOW: u32 = 50;
 
-/// Default `tail` window when `--window` is omitted — matches the
-/// `S16-handoff.kai` injection width named in `docs/character.md`.
+/// Default `tail` window when `--window` is omitted.
 const DEFAULT_TAIL_WINDOW: u32 = 12;
 
 #[derive(Parser, Debug)]

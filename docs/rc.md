@@ -57,7 +57,7 @@ the leading `S` when sorting lexically; duplicate slots (e.g. `S10-x.kai` and
 
 | Verb | Trigger | Typical work |
 |---|---|---|
-| `create` | `kj context create` / bootstrap | `06-markdown.kai`, `S00-stance.kai`, `S05-env.kai`, `S10-binding.kai`, `S11-person-input.kai`, `S16-handoff.kai`, `S17-predecessor.kai`, `S18-arrival.kai`, `S20-cache.kai`, `S25-datetime.kai`, `S35-orient.kai`, `S36-house-rules.kai`, `S45-shell-guard.kai`, `S46-commit-guard.kai`, `S50-council-seats.kai` |
+| `create` | `kj context create` / bootstrap | `06-markdown.kai`, `S00-stance.kai`, `S05-env.kai`, `S10-binding.kai`, `S11-person-input.kai`, `S18-arrival.kai`, `S20-cache.kai`, `S25-datetime.kai`, `S35-orient.kai`, `S36-house-rules.kai`, `S45-shell-guard.kai`, `S46-commit-guard.kai`, `S50-council-seats.kai` |
 | `fork` | `kj fork` | Cache breakpoint (`S30`), datetime (`S40`), council seats (`S50`) |
 | `attach` | `kj attach` | Per-attach hooks (e.g. opt-in `lib/attach/S20-cold-cache.kai`) |
 | `drift` | `kj drift push\|flush\|pull\|merge` | Prompt-cache maintenance (`S40-cache.kai`) or opt-in wake |
@@ -70,6 +70,43 @@ the leading `S` when sorting lexically; duplicate slots (e.g. `S10-x.kai` and
 Context env vars reach scripts and hook bodies as shell variables (not exported
 to child programs); `PATH`, `HOME`, `PWD`, `OLDPWD`, and `IFS` keep host values.
 Client-driven contexts set `KJ_PLACEMENT=session` on every lifecycle.
+
+### Upgrade the handoff hooks
+
+Shipped create and submit hooks no longer load character handoff notes or a
+predecessor excerpt. Plain rotation starts a new conversation without copying
+those blocks. Use `kj handoff tail` to read the character log, or choose
+`kj context rotate --handoff '<brief>'`, `--migrate`, or `--compact` to carry
+specific material. Earlier logs remain intact.
+
+For an existing installation, follow the [deploy workflow](operating.md#deploy-workflow)
+with these additional steps:
+
+1. Run `kaijutsu-server rc reseed --diff` for the target RC mount. Ordinary
+   `rc reseed` adds missing seeds; it does **not** replace existing files,
+   even if they match an earlier release.
+2. Review divergences, `.keep` markers, symlink targets, and supported
+   numeric aliases without `S`. Replace the reviewed stock **bodies** at
+   `lib/create/S16-handoff.kai`, `lib/create/S17-predecessor.kai`, and
+   `companion/submit/S10-handoff.kai` in the installed RC mount with the
+   inert versions from the release. Keep the per-character create links
+   to those shared bodies. Review the changed companion `tick`, `create`,
+   and `fork` files, Claude and Gemini prompts, and the optional cold-cache
+   attach hint. When updating a linked companion fork script, preserve its
+   installed link and update the target body. The updated companion tick
+   warns without driving a turn and does not read the old wrap-up prompt.
+   Leave local variants intact unless you review and approve changes to them;
+   do not use blanket `--force`.
+3. Update the handoff skill separately. Run `kaijutsu-server skills reseed --diff`
+   for the target skills mount, then apply the reviewed release edit to the
+   installed handoff `SKILL.md` if appropriate. Plain skills reseed will not
+   replace that existing file either.
+4. Check the diffs again. In a disposable context using the updated RC, verify
+   that fresh create and plain rotation do not recall a test note or earlier
+   prose, while `kj handoff tail` still finds the note and an explicit
+   `--handoff` reaches its successor. If you use companion, check that submit
+   does not recall notes and the size warning opens no turn before rotation
+   on the next tick.
 
 ### `rc.toml`: what a directory declares
 
