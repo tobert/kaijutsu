@@ -313,30 +313,49 @@ fn rotate_migrate_drop_none_keeps_everything() {
 }
 
 #[test]
-fn create_repeats_handoff_notes_except_on_migration() {
+fn create_and_plain_rotation_do_not_recall_character_handoff_notes() {
     crate::on_rc_thread(|| async {
         let f = rotation_fixture().await;
-        f.d.block_store().create_document(f.seat, crate::DocKind::Conversation, None).unwrap();
-        let noted = f.d.dispatch(&[s("handoff"), s("note"), s("Check the next sample")], &rotation_caller(f.seat, f.banto)).await;
+        seed_story(&f, 1);
+        let performer = rotation_caller(f.seat, f.banto);
+        let note = "Check the next sample";
+        let noted = f.d.dispatch(&[s("handoff"), s("note"), s(note)], &performer).await;
         assert!(noted.is_ok(), "{}", noted.message());
-        let notes_in = |context| f.d.block_store().block_snapshots(context).unwrap().into_iter()
-            .filter(|b| b.content.starts_with("=== Handoff: the last 12 notes") && b.content.contains("Check the next sample"))
-            .count();
+        let tail = f.d.dispatch(&[s("handoff"), s("tail")], &performer).await;
+        assert!(tail.is_ok() && tail.message().contains(note), "{}", tail.message());
+
         let created = f.d.dispatch(&[s("context"), s("create"), s("banto"), s("--name"), s("another")], &rotation_caller(f.root, f.ann)).await;
         assert!(created.is_ok(), "{}", created.message());
         let another = f.d.kernel_db().lock().resolve_context("another").unwrap();
-        assert_eq!(notes_in(another), 1);
+        let blocks = |context| f.d.block_store().block_snapshots(context).unwrap();
+        let recalled = |context| blocks(context).iter().any(|b| b.content.contains(note));
+        let carried_text = |context| blocks(context).iter().filter(|b| {
+            b.role == kaijutsu_types::Role::Model && b.kind == kaijutsu_types::BlockKind::Text && b.content == "M0"
+        }).count();
+        assert!(!recalled(another), "fresh create must not recall the character log");
 
-        let compacted = f.d.dispatch(&[s("context"), s("rotate"), s("--compact")], &rotation_caller(f.seat, f.banto)).await;
-        let compact = successor_of(&compacted);
-        assert_eq!(notes_in(compact), 1);
+        let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("--compact")], &performer).await;
+        let compact = successor_of(&rotated);
+        assert!(!recalled(compact), "compact must not recall the character log");
+        assert_eq!(carried_text(compact), 1, "compact must carry recent conversation text");
 
-        let migrated = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(compact, f.banto)).await;
-        let successor = successor_of(&migrated);
-        assert_eq!(notes_in(successor), 1, "migration carries the old recap without injecting a second one");
+        let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(compact, f.banto)).await;
+        let migrated = successor_of(&rotated);
+        assert!(!recalled(migrated), "migrate must not recall the character log");
+        assert_eq!(carried_text(migrated), 1, "migrate must carry conversation text once");
 
-        let fresh = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(successor, f.banto)).await;
-        assert_eq!(notes_in(successor_of(&fresh)), 1);
+        let brief = "Review the sample results.";
+        let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("--handoff"), s(brief)], &rotation_caller(migrated, f.banto)).await;
+        let handed_off = successor_of(&rotated);
+        assert!(blocks(handed_off).iter().any(|b| b.kind == kaijutsu_types::BlockKind::Notification
+            && b.content.contains(brief)), "explicit rotation must deliver the brief");
+        assert!(!recalled(handed_off), "explicit rotation must not also recall the character log");
+        assert_eq!(carried_text(handed_off), 0, "explicit brief does not copy conversation text");
+
+        let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(handed_off, f.banto)).await;
+        let successor = successor_of(&rotated);
+        assert!(!recalled(successor), "plain rotation must not recall the character log");
+        assert!(!blocks(successor).iter().any(|b| b.content.contains(brief)), "plain rotation must not repeat an earlier brief");
     });
 }
 
@@ -1513,6 +1532,8 @@ async fn rotate_help_says_live_actor_follow_the_successor_body() {
     let text = help.message().split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(text.contains("live actors then answer to the successor"), "{text}");
     assert!(!text.contains("moves no context"), "{text}");
+    assert!(text.contains("Deliver this brief to the successor as a system notification without copying the predecessor's conversation"), "{text}");
+    assert!(!text.contains("predecessor prose tail"), "{text}");
 }
 
 /// The beat scheduler detaches a context at its rotate horizon, then runs

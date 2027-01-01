@@ -655,6 +655,9 @@ fn kaijutsu_session_scenario() {
         // ------------------------------------------------------------
         // Rotation (`docs/writing.md`, "Rotating a context").
         // ------------------------------------------------------------
+        assert!(s.blocks(banto_ctx).iter().any(|b| b.role == Role::Model
+            && b.kind == BlockKind::Text && b.content == "signed off."),
+            "the predecessor must contain the prose the successor should not recall");
         let rotated = s.kj("kj context rotate banto").await;
         assert!(
             rotated.contains("Rotated banto: predecessor") && rotated.contains("archived") && rotated.contains("Successor:"),
@@ -669,33 +672,13 @@ fn kaijutsu_session_scenario() {
             assert_eq!(successor.performer, Some(banto_principal));
         }
 
-        // `S16-handoff.kai` injects the handoff tail as a `Notification`
-        // block, not into the hydrated instruction text `kj context prompt`
-        // renders (that surface covers the `(System, Text)` create-lifecycle
-        // blocks — `docs/writing.md` — plus runtime facts, not every
-        // notification a create-time rc script leaves). The block log is
-        // the durable record either way, so this checks it directly rather
-        // than the narrower rendered surface.
+        // Check the block log: `kj context prompt` does not show every rc notification.
         let banto_next_blocks = s.blocks(banto_next_ctx);
-        let handoff_injection = banto_next_blocks
-            .iter()
-            .find(|b| b.content.contains("Handoff") && b.content.contains("auto-injected at create"))
-            .unwrap_or_else(|| panic!("banto-next must have an injected handoff block"));
-        assert!(
-            handoff_injection.content.contains("lanes landed"),
-            "the injected handoff must carry the note that actually reached banto's own \
-             log, got: {}",
-            handoff_injection.content
-        );
-
-        let predecessor_injection = banto_next_blocks
-            .iter()
-            .find(|b| b.content.contains("Rotated from context"))
-            .unwrap_or_else(|| panic!("banto-next must have an injected predecessor excerpt"));
-        assert!(
-            predecessor_injection.content.contains("signed off."),
-            "the predecessor excerpt should reach banto's last turn, got: {}",
-            predecessor_injection.content
+        let recalls = |text: &str| banto_next_blocks.iter().any(|b| b.content.contains(text));
+        assert_eq!(
+            (recalls("lanes landed"), recalls("signed off.")),
+            (false, false),
+            "plain rotation must not inject either the character log or predecessor prose"
         );
     });
 }

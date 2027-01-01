@@ -344,10 +344,8 @@ enum ContextCommand {
         /// (default 6, at least 1).
         #[arg(long, requires = "compact", value_parser = clap::value_parser!(u64).range(1..))]
         keep: Option<u64>,
-        /// Carry a handoff brief into the successor context as a system
-        /// notification and set `ROTATED_HANDOFF=1` (so create rc skips the
-        /// predecessor prose tail). Useful when a context rotates itself with
-        /// a focused brief for the next stretch instead of carrying history.
+        /// Deliver this brief to the successor as a system notification
+        /// without copying the predecessor's conversation.
         #[arg(long, conflicts_with_all = ["migrate", "drop", "compact", "keep"])]
         handoff: Option<String>,
         /// Start one autonomous turn on the successor as soon as the rotation
@@ -4734,7 +4732,7 @@ pub(crate) mod tests {
 
     // Creating through a shell re-enters kaish for rc; use the production rc stack.
     #[test]
-    fn context_create_as_records_performer_and_loads_director_handoff() {
+    fn context_create_as_records_performer_without_recalling_handoff() {
         crate::spawn_kaish_thread("rc-test-thread", || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -4803,9 +4801,10 @@ pub(crate) mod tests {
         let instructions = crate::llm::extract_system_prompt_sections(&blocks).join("\n");
         assert!(instructions.contains("You steward active work and watch queues that need attention"), "{instructions}");
         assert!(!instructions.contains("obsolete-name"));
-        assert!(!instructions.contains("remember-the-operator-task"));
-        assert!(blocks.iter().any(|b| b.kind == kaijutsu_types::BlockKind::Notification
-            && b.content.contains("remember-the-operator-task")), "handoff must be a notification");
+        assert!(!blocks.iter().any(|b| b.content.contains("remember-the-operator-task")),
+            "create must not recall the performer's handoff log");
+        let tail = d.dispatch(&[s("handoff"), s("tail"), s("banto")], &caller).await;
+        assert!(tail.is_ok() && tail.message().contains("remember-the-operator-task"), "{}", tail.message());
         assert!(blocks.iter().filter(|b| b.role == kaijutsu_types::Role::System)
             .all(|b| b.id.principal_id == caller.inv.principal_id), "rc authorship stays with requester");
 
@@ -4816,25 +4815,13 @@ pub(crate) mod tests {
         assert!(d.kernel_db().lock().get_context(context).unwrap().unwrap().archived_at.is_some());
     }
 
-    // Creating a context of a character loads director handoff advice through rc,
-    // which re-enters kaish many levels deep (see `context_create_as_records_
-    // performer_and_loads_director_handoff` above); run it on the production
-    // rc stack rather than the default 2 MiB test-thread stack.
+    // Run the create lifecycle on the production rc stack.
     #[test]
-    fn context_create_as_preserves_character_names_in_rc_and_handoff_advice() {
-        crate::spawn_kaish_thread("rc-test-thread", || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(context_create_as_preserves_character_names_in_rc_and_handoff_advice_body());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    fn context_create_preserves_character_names_without_recalling_handoff() {
+        crate::on_rc_thread(context_create_preserves_character_names_without_recalling_handoff_body);
     }
 
-    async fn context_create_as_preserves_character_names_in_rc_and_handoff_advice_body() {
+    async fn context_create_preserves_character_names_without_recalling_handoff_body() {
         let d = std::sync::Arc::new(test_dispatcher_rc().await);
         d.set_self_arc();
         let mut caller = test_caller();
@@ -4865,27 +4852,11 @@ pub(crate) mod tests {
             let card = format!("context: '{label}' ({name})");
             assert!(blocks.iter().any(|b| b.kind == kaijutsu_types::BlockKind::Notification && b.content.contains(&card)),
                 "name={name}: no arrival card with {card:?}");
-            let handoff = blocks.iter().find(|b| b.kind == kaijutsu_types::BlockKind::Notification
-                && b.content.contains("name-specific-history")).expect("performer's handoff");
-            // The advice is shown in backticks; the test runs the command inside them.
-            let advice = handoff.content.lines().find(|line| line.trim_start().trim_start_matches('`').starts_with("kj handoff note"))
-                .expect("handoff command").trim().trim_matches('`');
-            let shell = crate::runtime::embedded_kaish::EmbeddedKaish::for_context(
-                &d,
-                "handoff-advice",
-                crate::runtime::context_shell::ShellIdentity {
-                    requester: caller.inv.principal_id, performer: caller.inv.principal_id, reviewer: None,
-                    context: id, session: caller.inv.session_id,
-                },
-                crate::runtime::context_shell::ShellPolicy::Rc(crate::rc::RcAuthority::for_test()), crate::runtime::context_shell::ShellCwd::Context,
-                None,
-                std::sync::Arc::new(crate::runtime::synthesis::NoopBlockSource),
-            ).await.unwrap();
-            let result = shell.execute_with_options(advice, kaish_kernel::ExecuteOptions::default()).await.unwrap();
-            assert!(result.ok(), "name={name}, advice={advice}: {result:?}");
+            assert!(!blocks.iter().any(|b| b.content.contains("name-specific-history")),
+                "name={name}: create must not recall the character log");
             let tail = d.dispatch(&[s("handoff"), s("tail"), s(name)], &caller).await;
-            assert!(tail.is_ok(), "{}", tail.message());
-            assert!(tail.message().contains("what you did, what is next"), "name={name}, advice={advice}, result={result:?}, tail={}", tail.message());
+            assert!(tail.is_ok() && tail.message().contains("name-specific-history"),
+                "name={name}: {}", tail.message());
         }
     }
 

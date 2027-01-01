@@ -98,7 +98,7 @@ impl Kernel {
             Ok(false) => Ok(()),
             Ok(true) => Err("the provider declined this context's last request, and sending it again would likely be declined too; \
                              its reviewer can allow the refusal ask (`kj ledger list`), a person's prompt continues it, \
-                             and `kj context rotate` starts fresh from a handoff".to_string()),
+                             and `kj context rotate` starts a new conversation".to_string()),
             Err(error) => Err(format!("could not read the context's last turn: {error}")),
         }
     }

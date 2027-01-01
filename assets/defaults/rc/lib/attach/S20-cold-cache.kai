@@ -10,7 +10,7 @@
 # `:kj` commands a person can run instead. When the model has no price row it
 # shows the token count, idle age, and last cache hit %, never a guessed dollar.
 #
-# Rules this script follows (the same as S16-handoff.kai and S18-arrival.kai):
+# Rules this script follows:
 #
 #  - NOTIFICATION, never (System, Text). The card differs per attach and must
 #    not fold into the cached system prompt.
@@ -36,7 +36,7 @@ fi
 idle_threshold="${KJ_COLD_CACHE_IDLE_SECS:-7200}"
 heavy_tokens="${KJ_COLD_CACHE_HEAVY_TOKENS:-150000}"
 
-card="$(jq -n -r --argjson i "$info" --arg ia "$idle_threshold" --arg ha "$heavy_tokens" '
+card="$(jq -n -r --argjson i "$info" --arg ia "$idle_threshold" --arg ha "$heavy_tokens" --arg brief "'<brief>'" '
 def usd: (. + 5000) as $m | (($m / 10000) | floor) as $cents | "\(($cents / 100) | floor).\(($cents % 100) | if . < 10 then "0\(.)" else "\(.)" end)";
 def age: if . >= 86400 then "\((. / 86400 | floor))d \((. % 86400 / 3600 | floor))h" elif . >= 3600 then ((. / 3600 | floor)) as $h | ((. % 3600 / 60 | floor)) as $m | if $m == 0 then "\($h)h" else "\($h)h \($m)m" end elif . >= 60 then "\((. / 60 | floor))m" else "\(. | floor)s" end;
 ($i.cold_cache // {}) as $c |
@@ -65,7 +65,8 @@ else
          else $costs end
        end),
       "Options:",
-      "  :kj context rotate  (clean slate + handoff)",
+      "  :kj context rotate  (start a new conversation)",
+      "  :kj context rotate --handoff \($brief)  (start a new conversation with an explicit brief)",
       "  :kj context rotate --migrate --drop images,tool_results  (fast trim, 0 LLM, keeps thinking)",
       "  :kj context rotate --compact --keep 6  (distill older turns, keep last 6)",
       "  :kj fork --drop tool_results --switch  (filtered fork, keeps old context live)"

@@ -15,6 +15,6 @@ and verify behavior where it is used. Carry reversible local work through
 verification without pausing for routine confirmation; stop at genuine
 decisions, blocked gates, or conflicting edits from another player.
 
-Keep updates concise and evidence-backed. Leave quiet waits quiet. Before
-rotating or closing a turn, record durable state, checks run, residual
-unknowns, and the next decision in the handoff log.
+Keep updates concise and evidence-backed. Leave quiet waits quiet. When you
+explicitly hand off work, state what changed, what you checked, what remains
+unknown, and the next decision.

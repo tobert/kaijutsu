@@ -3202,16 +3202,12 @@ esac
         d.kernel().shutdown_runtime_worker().await.unwrap();
     }
 
-    /// A large main context gets a wrap-up turn, not a check-in. The next tick
-    /// rotates it: the successor takes the label, rejoins the track the
-    /// predecessor was on, and the predecessor leaves it. The marker does not
-    /// carry to the successor.
     #[test]
-    fn companion_tick_asks_for_a_handoff_then_rotates_and_keeps_the_clock() {
-        crate::on_rc_thread(companion_tick_asks_for_a_handoff_then_rotates_and_keeps_the_clock_body);
+    fn companion_tick_warns_then_rotates_without_handoff() {
+        crate::on_rc_thread(companion_tick_warns_then_rotates_without_handoff_body);
     }
 
-    async fn companion_tick_asks_for_a_handoff_then_rotates_and_keeps_the_clock_body() {
+    async fn companion_tick_warns_then_rotates_without_handoff_body() {
         use crate::hyoushigi::BeatCommand;
         use kaijutsu_types::{ContextState, TrackId};
         let (d, main) = companion_fixture().await;
@@ -3219,30 +3215,60 @@ esac
         let mut commands = beat_stand_in(&d);
         fill_context(&d, main, 200_000);
 
-        // Tick 1: the seat is asked to write its handoff; no check-in runs.
+        let prose = "The sample is ready for review.";
+        insert_text_block(&d, main, prose);
+        let performer = d.kernel_db().lock().get_context(main).unwrap().unwrap().performer.unwrap();
+        let base = caller_with_context(main);
+        let writer = KjCaller {
+            inv: crate::invocation::Invocation { principal_id: performer, actor_id: performer, ..base.inv.clone() },
+            ..base
+        };
+        let note = "The next sample is due Friday.";
+        let noted = d.dispatch(&argv(&["handoff", "note", note]), &writer).await;
+        assert!(noted.is_ok(), "{}", noted.message());
+        let tail_before = d.dispatch(&argv(&["handoff", "tail"]), &writer).await;
+        assert!(tail_before.is_ok() && tail_before.message().contains(note), "{}", tail_before.message());
+        let before: std::collections::HashSet<_> = d.block_store().block_snapshots(main).unwrap()
+            .into_iter().map(|b| b.id).collect();
+
         fire_companion_tick(&d, main, 1).await;
         assert!(rc_errors(&d, main).is_empty(), "{:?}", rc_errors(&d, main));
-        assert!(checkins_of(&d, main).is_empty(), "no check-in while the seat wraps up");
-        let blocks = d.block_store().block_snapshots(main).unwrap();
-        let wrapup = crate::seed_scripts::seed_body("/config/rc/companion/tick/S10-wrapup.md")
-            .expect("companion wrapup seed");
-        assert!(blocks.iter().any(|b| b.role == Role::User && b.content.contains(wrapup.trim())),
-            "the wrap-up turn was driven: {:?}", block_contents_in(&d, main));
+        assert!(checkins_of(&d, main).is_empty(), "no check-in on the grace tick");
+        let added: Vec<_> = d.block_store().block_snapshots(main).unwrap().into_iter()
+            .filter(|b| !before.contains(&b.id)).collect();
+        assert!(!added.iter().any(|b| b.role == Role::User), "the grace tick must not drive a turn: {added:?}");
+        assert!(added.iter().any(|b| {
+            b.kind == BlockKind::Notification && b.content.contains("next tick")
+                && b.content.contains("without copying") && b.content.contains("history")
+        }), "the grace tick must warn about rotation without copying history: {added:?}");
+        assert!(!added.iter().any(|b| b.content.contains(note) || b.content.contains("kj handoff note")),
+            "the grace tick must not recall notes or ask for one: {added:?}");
         let env = |ctx| d.kernel_db().lock().get_context_env(ctx).unwrap().into_iter()
             .map(|e| (e.key, e.value)).collect::<std::collections::HashMap<_, _>>();
-        assert!(env(main).contains_key("WRAPUP_AT"), "the wrap-up is marked");
+        assert!(env(main).contains_key("WRAPUP_AT"), "the grace tick is marked");
         assert_eq!(d.kernel_db().lock().get_context(main).unwrap().unwrap().archived_at, None, "not rotated yet");
 
-        // Tick 2: the marker means the handoff had its tick; rotate.
+        // Consume the marker, including one left by the legacy wrap-up.
         fire_companion_tick(&d, main, 2).await;
         assert!(rc_errors(&d, main).is_empty(), "{:?}", rc_errors(&d, main));
         let successor = lookup_context_id(&d, "main");
         assert_ne!(successor, main, "the label moved to the successor");
         let old = d.kernel_db().lock().get_context(main).unwrap().unwrap();
         assert_ne!(old.context_state, ContextState::Live, "the predecessor was archived");
+        assert!(!env(main).contains_key("WRAPUP_AT"), "rotation consumes the legacy marker");
         let env = env(successor);
         assert_eq!(env.get("ROTATED_FROM"), Some(&main.to_hex()));
-        assert!(!env.contains_key("WRAPUP_AT"), "the marker stays with the predecessor");
+        assert!(!env.contains_key("WRAPUP_AT"), "the successor must not inherit the marker");
+        let contents = block_contents_in(&d, successor);
+        assert!(!contents.iter().any(|c| c.contains(prose) || c.contains(note)),
+            "plain rotation must not copy predecessor prose or character notes: {contents:?}");
+        let reader = KjCaller {
+            inv: crate::invocation::Invocation { context_id: Some(successor), ..writer.inv.clone() },
+            ..writer
+        };
+        let tail_after = d.dispatch(&argv(&["handoff", "tail"]), &reader).await;
+        assert!(tail_after.is_ok(), "{}", tail_after.message());
+        assert_eq!(tail_after.message(), tail_before.message(), "the character log remains available and unchanged");
 
         let mut seen = Vec::new();
         while let Ok(Some(command)) = tokio::time::timeout(std::time::Duration::from_millis(500), commands.recv()).await {
@@ -3259,8 +3285,7 @@ esac
         d.kernel().shutdown_runtime_worker().await.unwrap();
     }
 
-    /// A migrating rotation already carries the predecessor's prose, so the
-    /// create lifecycle injects no tail of it: the prose appears once.
+    /// Opt-in migration carries the predecessor's prose exactly once.
     #[test]
     fn a_migrating_rotation_injects_no_predecessor_tail() {
         crate::on_rc_thread(a_migrating_rotation_injects_no_predecessor_tail_body);
@@ -3954,54 +3979,37 @@ esac
         d.kernel().shutdown_runtime_worker().await.unwrap();
     }
 
-    /// When the person writes, the submit rc shows the seat the recent handoff
-    /// notes as a notification that serves only that turn, and says nothing
-    /// when the log is empty.
     #[test]
-    fn companion_submit_shows_handoff_notes_for_one_turn_only() {
-        crate::on_rc_thread(companion_submit_shows_handoff_notes_for_one_turn_only_body);
+    fn companion_submit_does_not_recall_character_handoff_notes() {
+        crate::on_rc_thread(companion_submit_does_not_recall_character_handoff_notes_body);
     }
 
-    async fn companion_submit_shows_handoff_notes_for_one_turn_only_body() {
+    async fn companion_submit_does_not_recall_character_handoff_notes_body() {
         let (d, main) = companion_fixture().await;
-        let person = d.kernel_db().lock().get_context(main).unwrap().unwrap().created_by;
-        let notes = |d: &KjDispatcher| -> Vec<kaijutsu_types::BlockSnapshot> {
-            d.block_store().block_snapshots(main).unwrap().into_iter()
-                .filter(|b| b.kind == BlockKind::Notification && b.content.contains("Handoff notes: the last"))
-                .collect()
-        };
-        let submit = |text: &'static str| {
-            let d = d.clone();
-            async move {
-                let mut failed = d.kernel().turn_flows().subscribe("turn.failed");
-                d.block_store().edit_draft(main, person, 0, text, 0).unwrap();
-                crate::runtime::prompt::submit(
-                    d.kernel(), main, person, kaijutsu_types::SessionId::new(),
-                    crate::runtime::prompt::PromptSource::Draft { edge: None },
-                ).await.expect("the submit commits");
-                // No provider is configured, so the turn fails after its submit rc ran.
-                tokio::time::timeout(std::time::Duration::from_secs(5), failed.recv())
-                    .await.expect("the submitted turn reports its failed startup");
-            }
-        };
-
-        submit("Good morning.").await;
-        assert!(notes(&d).is_empty(), "an empty log shows nothing: {:?}", block_contents_in(&d, main));
-
-        // A check-in writes the note as the character that plays the seat.
-        let kaiten = d.kernel_db().lock().get_context(main).unwrap().unwrap().performer.expect("main has a performer");
+        let row = d.kernel_db().lock().get_context(main).unwrap().unwrap();
+        let performer = row.performer.expect("main has a performer");
         let writer = {
             let base = caller_with_context(main);
-            KjCaller { inv: crate::invocation::Invocation { principal_id: kaiten, actor_id: kaiten, ..base.inv.clone() }, ..base }
+            KjCaller { inv: crate::invocation::Invocation { principal_id: performer, actor_id: performer, ..base.inv.clone() }, ..base }
         };
-        let r = d.dispatch(&argv(&["handoff", "note", "The disk on harbor is at 97 percent."]), &writer).await;
+        let note = "Check the report in /work/review.";
+        let r = d.dispatch(&argv(&["handoff", "note", note]), &writer).await;
         assert!(r.is_ok(), "note failed: {}", r.message());
+        let tail = d.dispatch(&argv(&["handoff", "tail"]), &writer).await;
+        assert!(tail.is_ok() && tail.message().contains(note), "{}", tail.message());
 
-        submit("Anything new?").await;
-        let shown = notes(&d);
-        assert_eq!(shown.len(), 1, "one copy after the note: {:?}", block_contents_in(&d, main));
-        assert!(shown[0].content.contains("97 percent"), "{}", shown[0].content);
-        assert!(shown[0].turn_scoped, "the notes serve only the turn they precede");
+        let mut failed = d.kernel().turn_flows().subscribe("turn.failed");
+        d.block_store().edit_draft(main, row.created_by, 0, "Anything new?", 0).unwrap();
+        crate::runtime::prompt::submit(
+            d.kernel(), main, row.created_by, kaijutsu_types::SessionId::new(),
+            crate::runtime::prompt::PromptSource::Draft { edge: None },
+        ).await.expect("the submit commits");
+        // No provider is configured, so the turn fails after its submit rc ran.
+        tokio::time::timeout(std::time::Duration::from_secs(5), failed.recv())
+            .await.expect("the submitted turn reports its failed startup");
+
+        assert!(!d.block_store().block_snapshots(main).unwrap().iter().any(|b| b.content.contains(note)),
+            "submit should not recall the character log");
     }
 
     /// Fork re-seeds: the child gets its own fresh datetime note on top of
@@ -6977,7 +6985,8 @@ esac
             assert!(text.starts_with("Cold cache · 1000 tokens · idle 2h 13m\n"), "{text}");
             assert!(text.contains("Last cache hit: 90% (no price configured)"), "{text}");
             for option in [
-                ":kj context rotate",
+                ":kj context rotate  (start a new conversation)",
+                ":kj context rotate --handoff '<brief>'",
                 ":kj context rotate --migrate --drop images,tool_results",
                 ":kj context rotate --compact --keep 6",
                 ":kj fork --drop tool_results --switch",
