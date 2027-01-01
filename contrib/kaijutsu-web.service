@@ -1,0 +1,11 @@
+[Unit]
+Description=Kaijutsu web preview (one pinned artifact revision)
+After=network.target
+
+[Service]
+Type=simple
+# The user manager does not inherit your login shell's environment. Either
+# import SSH_AUTH_SOCK into the user manager, or uncomment and set the socket:
+# Environment=SSH_AUTH_SOCK=%t/ssh-agent.socket
+# Replace every REPLACE_... value before starting. Invalid values stop startup.
+ExecStart=%h/bin/kaijutsu-web --host kernel.example --pin-host-key SHA256:REPLACE_WITH_HOST_KEY_FINGERPRINT --key-fingerprint SHA256:REPLACE_WITH_AGENT_KEY_FINGERPRINT --context REPLACE_WITH_32_LOWER_HEX_CONTEXT_ID --artifact artifact:REPLACE_WITH_32_LOWER_HEX_ARTIFACT_ID@REPLACE_WITH_REVISION --credential-file %h/.config/kaijutsu-web/viewer-password

@@ -4482,6 +4482,7 @@ dependencies = [
  "kaijutsu-present",
  "kaijutsu-telemetry",
  "kaijutsu-types",
+ "kaijutsu-web",
  "kaijutsu-wire",
  "kaish-kernel",
  "libc",
@@ -4590,6 +4591,26 @@ name = "kaijutsu-viz"
 version = "0.1.0"
 dependencies = [
  "proptest",
+]
+
+[[package]]
+name = "kaijutsu-web"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kaijutsu-cas",
+ "kaijutsu-client",
+ "kaijutsu-types",
+ "rustix 1.1.6",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

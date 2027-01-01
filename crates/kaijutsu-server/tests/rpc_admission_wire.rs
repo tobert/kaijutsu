@@ -1032,6 +1032,135 @@ fn w2_audio_rig_reads_config_without_ui_and_commits_capture() {
 }
 
 #[test]
+fn t1_quiet_artifact_preview_honors_exact_revision_and_revocation_over_ssh() {
+    use kaijutsu_client::rpc::KjExecutionResult;
+    use kaijutsu_web::{http, preview::Preview};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn request(addr: SocketAddr, path: &str, authenticated: bool) -> String {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            // Base64 of the fixture username and the 64 'a' characters below.
+            let auth = if authenticated {
+                format!("Authorization: Basic dmlld2VyOmFh{}YWE=\r\n", "YWFh".repeat(20))
+            } else {
+                String::new()
+            };
+            stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        }).await.expect("loopback HTTP request must settle")
+    }
+
+    async fn artifact(kj: &KernelHandle, ctx: ContextId, args: &[&str], exit: i32) -> KjExecutionResult {
+        let argv = std::iter::once("artifact").chain(args.iter().copied()).map(String::from).collect::<Vec<_>>();
+        let result = kj.execute_kj_quiet(ctx, &argv).await.expect("expected a terminal kj result over SSH");
+        assert_eq!(result.exit_code, exit, "{argv:?}: {result:?}");
+        assert!(result.command_block_id.is_none() && result.latch.is_none(), "{result:?}");
+        if exit == 0 {
+            assert!(result.stderr.is_empty(), "{result:?}");
+        } else {
+            assert!(result.stdout.is_empty() && result.data.is_none(), "{result:?}");
+            assert_eq!(result.stderr.trim_end(), format!("kj artifact {}: not found: artifact '{}' not found", args[0], args[1]));
+        }
+        result
+    }
+
+    run_local(|| async {
+        let rig = Rig::new().await;
+        let viewer_ctx = rig.seed_ctx("preview-reader").await;
+        let other_ctx = rig.seed_ctx("preview-other-seat").await;
+        let (viewer_key, _) = rig.key(rig.performer, KeyRole::Unknown);
+        let viewer = rig.session(viewer_key).await;
+        let owner = rig.session(rig.root.clone()).await;
+        let snapshots = || [rig.console, viewer_ctx, other_ctx].map(|ctx| rig.server.documents.block_snapshots(ctx).unwrap());
+        let before = snapshots();
+
+        let text = "  First line\n\nRésumé: <draft>";
+        let put = artifact(&owner, rig.console, &["put", "--subject", "Preview fixture", "--text", text], 0).await.data.unwrap();
+        let id = put["artifact_id"].as_str().unwrap();
+        let bare = format!("artifact:{id}");
+        let v1 = format!("{bare}@1");
+        let v2 = format!("{bare}@2");
+        assert_eq!(put["ref"].as_str(), Some(v1.as_str()));
+        artifact(&viewer, viewer_ctx, &["get", &v1], 1).await;
+
+        let grant = artifact(&owner, rig.console, &["share", &v1, "--scope", "context", "--target", &viewer_ctx.to_hex(), "--mode", "this_revision"], 0).await.data.unwrap();
+        let grant_id = grant["grant_id"].as_i64().unwrap().to_string();
+        let newer = artifact(&owner, rig.console, &["update", &bare, "--base-rev", "1", "--text", "Unshared second revision"], 0).await.data.unwrap();
+        assert_eq!(newer["ref"].as_str(), Some(v2.as_str()));
+
+        let info = artifact(&viewer, viewer_ctx, &["info", &v1], 0).await.data.unwrap();
+        assert_eq!(info["ref"].as_str(), Some(v1.as_str()));
+        assert_eq!(info["mime_type"], "text/plain");
+        assert_eq!(info["size_bytes"].as_u64(), Some(text.len() as u64));
+        assert!(info["current_rev"].is_null(), "the pinned share does not reveal the current revision");
+        let preview = artifact(&viewer, viewer_ctx, &["get", &v1], 0).await;
+        assert_eq!(preview.stdout, format!("{text}\n"), "kj appends a newline; stdout is a preview, not the stored bytes");
+        assert!(preview.data.is_none());
+
+        // The SSH character performs both seats. Only the addressed seat has the grant.
+        artifact(&viewer, other_ctx, &["get", &v1], 1).await;
+        for target in [&bare, &v2] {
+            artifact(&viewer, viewer_ctx, &["get", target], 1).await;
+        }
+        artifact(&owner, rig.console, &["revoke", &bare, "--grant-id", &grant_id], 0).await;
+        artifact(&viewer, viewer_ctx, &["info", &v1], 1).await;
+        artifact(&viewer, viewer_ctx, &["get", &v1], 1).await;
+        let owner_info = artifact(&owner, rig.console, &["info", &bare], 0).await.data.unwrap();
+        assert_eq!(owner_info["ref"].as_str(), Some(v2.as_str()));
+        assert_eq!(owner_info["hash"], newer["hash"]);
+        assert_eq!(snapshots(), before, "quiet RPCs must not publish commands or artifact contents");
+
+        let reads = rig.server.kernel_db.lock().cas_reads(Some(rig.performer), None, 100).unwrap();
+        let gets: Vec<_> = reads.iter().filter(|row| row.route == "kj artifact get").collect();
+        assert_eq!(gets.len(), 6, "each viewer get is audited: {gets:?}");
+        let allowed: Vec<_> = gets.iter().filter(|row| row.allowed).collect();
+        assert_eq!(allowed.len(), 1, "only the pinned read was authorized: {gets:?}");
+        assert_eq!(allowed[0].requester, rig.performer);
+        assert_eq!(allowed[0].context, Some(viewer_ctx));
+        assert_eq!(allowed[0].hash.as_deref(), put["hash"].as_str());
+        assert!(gets.iter().filter(|row| !row.allowed).all(|row| row.hash.is_none()));
+
+        let grant = artifact(&owner, rig.console, &["share", &v1, "--scope", "context", "--target", &viewer_ctx.to_hex(), "--mode", "this_revision"], 0).await.data.unwrap();
+        let grant_id = grant["grant_id"].as_i64().unwrap().to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = format!("/artifact/{id}@1");
+        let preview = Preview::new(viewer_ctx, &v1).unwrap();
+        let server = tokio::task::spawn_local(async move {
+            let reference = preview.artifact_ref().to_owned();
+            http::serve(listener, &reference, &"a".repeat(64), move || {
+                let (preview, viewer) = (preview.clone(), viewer.clone());
+                async move { preview.read(&viewer).await }
+            }).await.unwrap();
+        });
+        let viewer_reads = || rig.server.kernel_db.lock().cas_reads(Some(rig.performer), None, 100).unwrap();
+        let denied = request(addr, &path, false).await;
+        assert_eq!(viewer_reads().len(), reads.len(), "HTTP authentication must precede SSH reads");
+
+        let response = request(addr, &path, true).await;
+        let (head, body) = response.split_once("\r\n\r\n").expect("HTTP response headers");
+        assert!(head.starts_with("HTTP/1.1 200 "), "authenticated pinned preview failed: {response:?}");
+        assert!(denied.starts_with("HTTP/1.1 401 "), "{denied:?}");
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("\r\ncontent-type: text/plain"), "{head:?}");
+        assert!(head.contains("\r\ncache-control: no-store"), "{head:?}");
+        assert_eq!(body, text, "strip the transport newline, not any of the stored text");
+        assert_eq!(viewer_reads().len(), reads.len() + 2, "one authorized info and get");
+
+        artifact(&owner, rig.console, &["revoke", &bare, "--grant-id", &grant_id], 0).await;
+        let revoked = request(addr, &path, true).await;
+        assert!(revoked.starts_with("HTTP/1.1 404 "), "must not serve a cached preview: {revoked:?}");
+        assert!(!revoked.contains(text) && !revoked.contains(put["hash"].as_str().unwrap()));
+        assert_eq!(viewer_reads().len(), reads.len() + 3, "recheck info after revoke; do not attempt get");
+        assert_eq!(snapshots(), before, "HTTP previews must not publish conversation blocks");
+        server.abort();
+    });
+}
+
+#[test]
 fn t5_audio_cas_reads_ranges_and_rechecks_grants_on_the_open_reader() {
     use kaijutsu_cas::{ContentHash, ContentStore};
     use kaijutsu_client::{RpcError, audio_rpc::MAX_AUDIO_CAS_CHUNK_BYTES};

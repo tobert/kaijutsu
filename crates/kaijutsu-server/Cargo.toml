@@ -90,6 +90,7 @@ kaijutsu-council = { workspace = true, features = ["test-util"] }
 nagaya-api-fake = { workspace = true }
 approval-ledger.workspace = true
 kaijutsu-client.workspace = true
+kaijutsu-web.workspace = true
 kaijutsu-cas.workspace = true
 kaijutsu-kernel = { workspace = true, features = ["test-mock", "test-util"] }
 kaijutsu-types.workspace = true

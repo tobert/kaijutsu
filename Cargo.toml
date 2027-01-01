@@ -9,6 +9,7 @@ members = [
     "crates/kaijutsu-kernel",
     "crates/kaijutsu-client",
     "crates/kaijutsu-server",
+    "crates/kaijutsu-web",
     "crates/kaijutsu-xr",
     "crates/kaijutsu-mcp",
     "crates/kaijutsu-present",
@@ -68,6 +69,7 @@ kaijutsu-diff = { path = "crates/kaijutsu-diff" }
 kaijutsu-kernel = { path = "crates/kaijutsu-kernel" }
 kaijutsu-client = { path = "crates/kaijutsu-client" }
 kaijutsu-server = { path = "crates/kaijutsu-server" }
+kaijutsu-web = { path = "crates/kaijutsu-web" }
 kaijutsu-telemetry = { path = "crates/kaijutsu-telemetry" }
 kaijutsu-agent-tools = { path = "crates/kaijutsu-agent-tools" }
 approval-ledger = { path = "crates/approval-ledger" }
